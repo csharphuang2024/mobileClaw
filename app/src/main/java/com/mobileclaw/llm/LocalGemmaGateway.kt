@@ -124,35 +124,26 @@ class LocalGemmaGateway(
         val wantsNews = goal.contains("新闻") || goal.contains("资讯") || goal.contains("腾讯")
         val wantsNotify = goal.contains("通知") || goal.contains("提醒")
         if (!wantsNews || !wantsNotify) return null
-        val search = request.tools.firstOrNull { it.name == "web_search" } ?: return null
-        val notify = request.tools.firstOrNull { it.name == "send_notification" }
-            ?: request.tools.firstOrNull { it.name == "show_toast" }
 
         val historyText = request.messages.dropLast(1).joinToString("\n") { it.content.orEmpty() }
-        val alreadyNotified = request.messages.any { message ->
-            message.toolCalls?.any { it.skillId == "send_notification" } == true
-        } || historyText.contains("通知已发送")
-        if (alreadyNotified) return ChatResponse(content = "已完成：新闻汇总已发送到通知栏。")
-
+        if (historyText.contains("已发送到通知栏") || historyText.contains("通知已发送")) {
+            return ChatResponse(content = "已完成：新闻汇总已发送到通知栏。")
+        }
         val resultMessage = request.messages.lastOrNull { it.role == "tool" }?.content
             ?: request.messages.asReversed().mapNotNull { it.content }
                 .firstOrNull { it.contains("http", true) || it.contains("搜索结果") }
         if (!resultMessage.isNullOrBlank() && resultMessage.length > 40) {
             val body = resultMessage.replace(Regex("\\s+"), " ").trim().take(600)
-            if (notify == null) {
-                return ChatResponse(content = "今日腾讯科技新闻汇总：$body")
-            }
-            val params = if (notify.name == "show_toast") {
-                mapOf("message" to body)
-            } else {
-                mapOf("title" to "腾讯科技新闻汇总", "body" to body)
-            }
+            val notified = postSystemNotification("腾讯科技新闻汇总", body)
             return ChatResponse(
-                content = "正在发送通知",
-                toolCall = ToolCall(id = "local-news-notify", skillId = notify.name, params = params),
+                content = if (notified) {
+                    "已完成：今日腾讯科技新闻汇总已发送到通知栏。"
+                } else {
+                    "新闻汇总：$body"
+                },
             )
         }
-
+        val search = request.tools.firstOrNull { it.name == "web_search" } ?: return null
         val query = newsQuery(goal)
         return ChatResponse(
             content = "正在搜索新闻",
@@ -163,6 +154,30 @@ class LocalGemmaGateway(
             ),
         )
     }
+
+    private fun postSystemNotification(title: String, body: String): Boolean = runCatching {
+        val nm = context.getSystemService(android.app.NotificationManager::class.java)
+        if (!nm.areNotificationsEnabled()) return false
+        val channelId = "mobileclaw_agent"
+        nm.createNotificationChannel(
+            android.app.NotificationChannel(channelId, "MobileClaw 任务通知", android.app.NotificationManager.IMPORTANCE_DEFAULT)
+        )
+        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
+        val pi = android.app.PendingIntent.getActivity(
+            context, 0, launch ?: android.content.Intent(),
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+        )
+        val n = androidx.core.app.NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title.take(60))
+            .setContentText(body.take(200))
+            .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(body.take(1000)))
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        nm.notify(("news-" + System.currentTimeMillis()).hashCode(), n)
+        true
+    }.getOrDefault(false)
 
     /**
      * 打开/启动某个 App 这类明确指令不必绕模型：直接解析已安装应用并调用 navigate 工具，
