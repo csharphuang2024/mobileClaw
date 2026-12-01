@@ -98,16 +98,6 @@ class MainActivity : ComponentActivity() {
                             )
                         )
                     }
-                    val ent = kotlinx.coroutines.runBlocking {
-                        gateway.chat(
-                            com.mobileclaw.llm.ChatRequest(
-                                messages = listOf(com.mobileclaw.llm.Message(role = "user", content = "帮我汇总下今日娱乐新闻并发通知")),
-                                tools = listOf(tool, searchTool, notifyTool),
-                                stream = false,
-                            )
-                        )
-                    }
-                    out.appendText("ENT tool=" + (ent.toolCall?.skillId ?: "none") + " params=" + ent.toolCall?.params + " content=" + (ent.content ?: "").take(120) + "\n")
                     out.appendText("SEARCH tool=" + (search.toolCall?.skillId ?: "none") + " params=" + search.toolCall?.params + " content=" + (search.content ?: "").take(160).replace("\n", " ") + "\n")
                     val notifyTool = com.mobileclaw.llm.ToolDefinition(
                         name = "send_notification",
