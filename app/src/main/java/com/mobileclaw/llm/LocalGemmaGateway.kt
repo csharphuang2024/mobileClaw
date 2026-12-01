@@ -9,11 +9,7 @@ import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
-import com.mobileclaw.vpn.AppHttpProxy
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.util.concurrent.TimeUnit
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
@@ -122,15 +118,18 @@ class LocalGemmaGateway(
      * “搜新闻 + 发通知”改成确定性流程：先 web_search，拿到结果后直接 send_notification，
      * 不再让小模型反复选择工具。只对同时包含新闻/资讯和通知的目标生效。
      */
-    private suspend fun deterministicNewsNotification(request: ChatRequest): ChatResponse? {
+    private suspend fun deterministicNewsNotification(
+        request: ChatRequest,
+        modelPath: String,
+        mmprojPath: String,
+    ): ChatResponse? {
         val userMessages = request.messages.filter { it.role == "user" }.mapNotNull { it.content }
-        val goal = userMessages.firstOrNull { it.contains("新闻") || it.contains("资讯") || it.contains("腾讯") }
+        val goal = userMessages.firstOrNull { it.contains("新闻") || it.contains("资讯") || it.contains("热点") }
             ?: userMessages.lastOrNull() ?: return null
-        val wantsNews = goal.contains("新闻") || goal.contains("资讯") || goal.contains("腾讯")
+        val wantsNews = listOf("新闻", "资讯", "热点", "报道").any { goal.contains(it) }
         val wantsNotify = goal.contains("通知") || goal.contains("提醒")
         if (!wantsNews || !wantsNotify) return null
 
-        // 工具选择阶段（只决定用哪些工具）不执行新闻流程，也不发通知
         val looksLikeToolSelector = request.messages.any { message ->
             message.role == "system" && (
                 message.content?.contains("Select the smallest useful MobileClaw tool set", ignoreCase = true) == true ||
@@ -139,166 +138,71 @@ class LocalGemmaGateway(
         }
         if (looksLikeToolSelector) return null
 
-        // 按用户主题抓取对应的真实新闻源；不要把娱乐/体育等硬套成科技。
         val topic = newsTopic(goal)
-        val isTech = listOf("科技", "数码", "AI", "人工智能", "腾讯", "互联网", "手机", "芯片").any { topic.contains(it, true) }
-        val headlines = fetchNewsHeadlines(topic, isTech)
-        if (headlines.isNotEmpty()) {
-            val picked = headlines.take(6)
-            val title = topic + "新闻汇总"
-            val body = picked.joinToString("\n") { item ->
-                if (item.second.isBlank()) "• " + item.first else "• " + item.first + " — " + item.second
-            }
-            val posted = NewsNotificationDedup.shouldPost(goal)
-            if (posted) postSystemNotification(title, body)
-            return if (posted) ChatResponse(content = title + "：\n" + body) else ChatResponse(content = null)
-        }
-
-
-        // 真正的工具结果只认 role=tool 且足够长的观察；绝不用系统提示词兜底
         val toolObservation = request.messages.lastOrNull { message ->
-            message.role == "tool" && (message.content?.length ?: 0) > 40 &&
-                (message.content!!.contains("http", true) || message.content.contains("搜索结果") || message.content.contains("腾讯"))
+            message.role == "tool" && (message.content?.length ?: 0) > 60
         }?.content
 
-        if (toolObservation != null) {
-            val body = cleanNewsBody(toolObservation)
-            if (body.length < 30) return null
+        if (!toolObservation.isNullOrBlank()) {
+            // 不写死来源：用本地模型对“搜索到的网页结果”做筛选、去重、去广告，再发通知。
+            val digest = summarizeNews(topic, toolObservation, modelPath, mmprojPath)
+                .ifBlank { cleanNewsBody(toolObservation) }
+                .replace(Regex("\\n{2,}"), "\n")
+                .trim()
+            if (digest.length < 20) return null
             val posted = NewsNotificationDedup.shouldPost(goal)
-            if (posted) postSystemNotification("腾讯科技新闻汇总", body)
-            // 第一次给出摘要作为最终回答；后续阶段不再重复显示"已完成"
-            return if (posted) {
-                ChatResponse(content = "今日腾讯科技新闻汇总：\n$body")
-            } else {
-                ChatResponse(content = null)
-            }
+            if (posted) postSystemNotification(topic + "新闻汇总", digest)
+            return if (posted) ChatResponse(content = topic + "新闻汇总：\n" + digest) else ChatResponse(content = null)
         }
 
         val search = request.tools.firstOrNull { it.name == "web_search" } ?: return null
-        val query = newsQuery(goal)
+        val date = java.text.SimpleDateFormat("M月d日", java.util.Locale.CHINA).format(java.util.Date())
+        val query = topic + " 今日新闻 " + date
         return ChatResponse(
             content = "正在搜索新闻",
             toolCall = ToolCall(
                 id = "local-news-search",
                 skillId = search.name,
-                params = mapOf("query" to query, "max_results" to 8, "engine" to "bing"),
+                params = mapOf("query" to query, "max_results" to 8, "engine" to "auto"),
             ),
         )
     }
 
-    private val newsHttp by lazy {
-        OkHttpClient.Builder()
-            .proxySelector(AppHttpProxy.proxySelector())
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .build()
-    }
-
-    private suspend fun fetchNewsHeadlines(topic: String, isTech: Boolean): List<Pair<String, String>> = withContext(Dispatchers.IO) {
-        val query = java.net.URLEncoder.encode(topic + " 新闻", "UTF-8")
-        val feeds = buildList {
-            add("https://www.bing.com/news/search?q=" + query + "&format=RSS")
-            if (isTech) {
-                add("https://www.ithome.com/rss/")
-                add("https://rss.sina.com.cn/tech/rollnews.xml")
-            } else if (listOf("财经", "股票", "金融", "经济").any { topic.contains(it, true) }) {
-                add("https://rss.sina.com.cn/finance/rollnews.xml")
-            }
+    private suspend fun summarizeNews(
+        topic: String,
+        raw: String,
+        modelPath: String,
+        mmprojPath: String,
+    ): String = runCatching {
+        val instruction = buildString {
+            appendLine("你是新闻编辑。下面是围绕“$topic”的网页搜索结果。")
+            appendLine("请完成：")
+            appendLine("1. 只保留与“$topic”直接相关、看起来是真实新闻的内容；")
+            appendLine("2. 删除广告、登录提示、Cookie、站点介绍、导航、评论、无关链接；")
+            appendLine("3. 合并重复报道，保留最新、最具体的事实；")
+            appendLine("4. 输出 3-5 条，每行以“• ”开头，每条不超过 60 字，不要编造；")
+            appendLine("5. 如果没有任何可靠内容，只输出“未找到相关新闻”。")
+            appendLine()
+            appendLine("搜索结果：")
+            appendLine(raw.take(4000))
         }
-        for (url in feeds) {
-            val items = runCatching {
-                val request = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
-                newsHttp.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use emptyList<Pair<String, String>>()
-                    val xml = response.body?.string().orEmpty()
-                    Regex("<item>([\\s\\S]*?)</item>").findAll(xml).map { match ->
-                        val item = match.groupValues[1]
-                        val title = Regex("<title>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</title>").find(item)
-                            ?.groupValues?.get(1)?.trim().orEmpty()
-                        val desc = Regex("<description>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</description>", RegexOption.DOT_MATCHES_ALL)
-                            .find(item)?.groupValues?.get(1)
-                            ?.replace("&lt;", "<")
-                            ?.replace("&gt;", ">")
-                            ?.replace("&amp;", "&")
-                            ?.replace("&quot;", "\"")
-                            ?.replace("&#39;", "'")
-                            ?.replace("&nbsp;", " ")
-                            ?.replace(Regex("(?s)<[^>]+>"), " ")
-                            ?.replace(Regex("\\s+"), " ")
-                            ?.trim().orEmpty()
-                            .take(120)
-                        title to desc
-                    }.filter { it.first.length in 6..80 && !it.first.contains("BingNews", true) }
-                        .take(12).toList()
-                }
-            }.getOrDefault(emptyList())
-            if (items.isNotEmpty()) return@withContext items
-        }
-        emptyList()
-    }
-
-    private fun cleanNewsBody(raw: String): String {
-        val bad = listOf(
-            "未登录", "登录后", "请登录", "广告", "个性化", "duckduckgo", "bing.com", "www.", "http",
-            "cookie", "隐私", "政策", "当前您处于", "查看更多", "阅读全文", "腾讯网-科技",
-            "腾讯科技的主页", "腾讯网从2003年", "区域垂直", "生活服务", "社会化媒体", "互联网媒体",
+        val prompt = buildChatMlPrompt(instruction, 0)
+        val output = LocalLlamaRuntime.generate(
+            modelPath = modelPath,
+            mmprojPath = mmprojPath,
+            prompt = prompt,
+            images = emptyList(),
+            maxTokens = 320,
+            temperature = 0.3f,
+            topP = 0.9f,
+            topK = 40,
         )
-        val lines = raw
-            .replace(Regex("(?s)<[^>]+>"), "\n")
-            .replace("。", "\n")
-            .split('\n')
-            .map { it.replace(Regex("\\s+"), " ").trim() }
-            .filter { it.length in 6..160 }
-            .filterNot { line -> bad.any { line.contains(it, ignoreCase = true) } }
-            .filterNot { line -> line.count { it.isDigit() } > line.length / 2 }
-            .distinct()
-        val numbered = lines.filter { Regex("^\\d+[.、]").containsMatchIn(it) }
-        val picked = (numbered.ifEmpty { lines }).take(6)
-        val digest = picked.joinToString("\n")
-        if (digest.length >= 30) return digest
-        return raw.replace(Regex("(?s)<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim().take(300)
-    }
-
-    private fun postSystemNotification(title: String, body: String): Boolean = runCatching {
-        val nm = context.getSystemService(android.app.NotificationManager::class.java)
-        if (!nm.areNotificationsEnabled()) return false
-        val channelId = "mobileclaw_news_v2"
-        val sound = android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION)
-        val attrs = android.media.AudioAttributes.Builder()
-            .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION)
-            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-        val channel = android.app.NotificationChannel(channelId, "MobileClaw 新闻通知", android.app.NotificationManager.IMPORTANCE_HIGH).apply {
-            description = "新闻汇总与任务完成通知"
-            enableVibration(true)
-            vibrationPattern = longArrayOf(0, 300, 150, 300)
-            setSound(sound, attrs)
-            enableLights(true)
-        }
-        nm.createNotificationChannel(channel)
-        val intent = android.content.Intent(context, com.mobileclaw.ui.MainActivity::class.java).apply {
-            action = android.content.Intent.ACTION_MAIN
-            addCategory(android.content.Intent.CATEGORY_LAUNCHER)
-            flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val pi = android.app.PendingIntent.getActivity(
-            context, 10086, intent,
-            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
-        )
-        val n = androidx.core.app.NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle(title.take(60))
-            .setContentText(body.take(200))
-            .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(body.take(1200)))
-            .setDefaults(androidx.core.app.NotificationCompat.DEFAULT_ALL)
-            .setVibrate(longArrayOf(0, 300, 150, 300))
-            .setAutoCancel(true)
-            .setOnlyAlertOnce(false)
-            .setContentIntent(pi)
-            .build()
-        nm.notify(NEWS_NOTIFICATION_ID, n)
-        true
-    }.getOrDefault(false)
+        output.cleanLocalGeneratedText().lines()
+            .map { it.trim() }
+            .filter { it.startsWith("•") || it.startsWith("-") || it.startsWith("*") }
+            .take(6)
+            .joinToString("\n")
+    }.getOrDefault("")
 
     /**
      * 打开/启动某个 App 这类明确指令不必绕模型：直接解析已安装应用并调用 navigate 工具，
@@ -367,7 +271,7 @@ class LocalGemmaGateway(
         val needsTools = taskType != TaskType.CHAT && taskType != TaskType.GENERAL
         val effective = if (needsTools) request else request.copy(tools = emptyList())
         if (needsTools) {
-            deterministicNewsNotification(effective)?.let { response ->
+            deterministicNewsNotification(effective, modelPath, mmprojPath)?.let { response ->
                 Log.i("LocalGemma", "news-flow step=" + (response.toolCall?.skillId ?: "done"))
                 return response
             }
