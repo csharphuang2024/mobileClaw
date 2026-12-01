@@ -664,7 +664,7 @@ private fun ChatRequest.collectLlamaImages(): List<ByteArray> {
 }
 
 /** Keeps vision tokens (and memory) bounded: longest side 1280 px, JPEG. */
-private fun downscaleLlamaImage(bytes: ByteArray, maxSide: Int = 1280): ByteArray {
+private fun downscaleLlamaImage(bytes: ByteArray, maxSide: Int = 768): ByteArray {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return bytes

@@ -51,6 +51,29 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (intent?.getStringExtra("test_llm") == "vision") {
+            Thread {
+                val out = java.io.File(filesDir, "qwen_vision_test.txt")
+                try {
+                    val image = java.io.File(filesDir, "test.jpg").readBytes()
+                    val dir = java.io.File(filesDir, "models/qwen25vl-3b-abliterated")
+                    val prompt = "<|im_start|>user\n<__media__>\n这张图里是什么？请简短描述。<|im_end|>\n<|im_start|>assistant\n"
+                    val t0 = System.currentTimeMillis()
+                    val text = kotlinx.coroutines.runBlocking {
+                        com.mobileclaw.llm.LocalLlamaRuntime.generate(
+                            java.io.File(dir, "ggml-model-Q4_K_M.gguf").absolutePath,
+                            java.io.File(dir, "mmproj-ggml-model-f16.gguf").absolutePath,
+                            prompt,
+                            listOf(image),
+                            32,
+                        )
+                    }
+                    out.appendText("OK " + (System.currentTimeMillis() - t0) + "ms: " + text + "\n")
+                } catch (t: Throwable) {
+                    out.appendText("FAILED: " + t + "\n")
+                }
+            }.start()
+        }
         if (intent?.getStringExtra("test_llm") == "qwen") {
             Log.i("QwenTest", "start")
             Thread {
