@@ -200,6 +200,25 @@ class LocalGemmaGateway(
      * 避免小模型工具调用不稳导致任务卡住。仅在没有历史工具结果时触发。
      */
 
+    private suspend fun continueCreative(
+        tail: String,
+        modelPath: String,
+        mmprojPath: String,
+    ): String = runCatching {
+        val instruction = "你是小说作者。下面是你正在写的故事的最后部分。请直接接着写，不要重复已有内容，用完整句子写完结尾，只输出续写的正文。\n\n故事最后部分：\n" + tail + "\n\n请继续："
+        val prompt = buildChatMlPrompt(instruction, 0)
+        LocalLlamaRuntime.generate(
+            modelPath = modelPath,
+            mmprojPath = mmprojPath,
+            prompt = prompt,
+            images = emptyList(),
+            maxTokens = 512,
+            temperature = 0.7f,
+            topP = 0.9f,
+            topK = 40,
+        ).cleanLocalGeneratedText()
+    }.getOrDefault("")
+
     private fun cleanNewsBody(raw: String): String {
         val bad = listOf(
             "未登录", "登录后", "请登录", "广告", "个性化", "duckduckgo", "www.", "http",
@@ -325,6 +344,10 @@ class LocalGemmaGateway(
             tool.name == "send_notification" && !notifyAsked
         }
         val effective = if (needsTools) request.copy(tools = modelTools) else request.copy(tools = emptyList())
+        val creative = !needsTools && looksCreative(currentGoal)
+        if (creative && !CreativeDedup.shouldGenerate(currentGoal)) {
+            return ChatResponse(content = null)
+        }
         if (needsTools) {
             deterministicResearch(effective, modelPath, mmprojPath)?.let { response ->
                 Log.i("LocalGemma", "news-flow step=" + (response.toolCall?.skillId ?: "done"))
@@ -341,7 +364,10 @@ class LocalGemmaGateway(
             effective.tools.isEmpty() -> effective.toLocalPrompt(includeInlineImageNotes = true)
             else -> effective.toLocalToolPrompt(includeInlineImageNotes = true)
         }
-        val prompt = buildChatMlPrompt(instruction, images.size)
+        val finalInstruction = if (creative) {
+            instruction + "\n\n请直接写出完整作品，结尾必须落在完整句子上，篇幅控制在 800 字以内。"
+        } else instruction
+        val prompt = buildChatMlPrompt(finalInstruction, images.size)
         val debugFile = java.io.File(context.filesDir, "qwen_chat.log")
         val started = System.currentTimeMillis()
         fun debug(line: String) {
@@ -355,7 +381,11 @@ class LocalGemmaGateway(
             mmprojPath = mmprojPath,
             prompt = prompt,
             images = images,
-            maxTokens = if (needsTools) 1024 else 256,
+            maxTokens = when {
+                needsTools -> 1024
+                creative -> 1024
+                else -> 256
+            },
             temperature = 0.6f,
             topP = 0.9f,
             topK = 40,
@@ -367,9 +397,22 @@ class LocalGemmaGateway(
                 if (request.stream) request.onToken?.invoke(delta)
             },
         )
-        debug("done chars=${rawContent.length} cost=${System.currentTimeMillis() - started}ms")
-        if (effective.tools.isNotEmpty()) debug("raw=" + rawContent.take(300).replace("\n", " "))
-        val content = rawContent.cleanLocalGeneratedText()
+        var finalRaw = rawContent
+        if (creative && finalRaw.isNotBlank() && !finalRaw.endsComplete()) {
+            repeat(2) {
+                val tail = finalRaw.takeLast(700)
+                val cont = continueCreative(tail, modelPath, mmprojPath)
+                if (cont.isBlank()) return@repeat
+                val cleaned = stripOverlap(finalRaw, cont)
+                if (cleaned.isBlank()) return@repeat
+                finalRaw = finalRaw.trimEnd() + cleaned
+                if (finalRaw.endsComplete()) return@repeat
+            }
+        }
+        if (creative && finalRaw.isNotBlank()) CreativeDedup.mark(currentGoal)
+        debug("done chars=${rawContent.length} finalChars=${finalRaw.length} cost=${System.currentTimeMillis() - started}ms")
+        if (effective.tools.isNotEmpty()) debug("raw=" + finalRaw.take(300).replace("\n", " "))
+        val content = finalRaw.cleanLocalGeneratedText()
         debug("clean chars=${content.length}")
         // 1) 严格格式（Gemma 原有的 JSON 解析）
         content.toLocalToolResponse(effective.tools)?.withValidToolCall(effective.tools)?.let { response ->
@@ -385,7 +428,7 @@ class LocalGemmaGateway(
                 return response
             }
         }
-        Log.i("LocalGemma", "llama vl done model=${model.id} rawChars=${rawContent.length} cleanChars=${content.length} cost=${System.currentTimeMillis() - startedAt}ms")
+        Log.i("LocalGemma", "llama vl done model=${model.id} rawChars=${finalRaw.length} cleanChars=${content.length} cost=${System.currentTimeMillis() - startedAt}ms")
         // 3) 看起来是工具指令但解析失败：不要把一大段原始 JSON 当回答显示，给一句可继续的提示。
         if (content.looksLikeLocalToolDirective()) {
             debug("tool-parse-failed")
@@ -1047,5 +1090,36 @@ private fun researchQuery(goal: String): String {
         "$topic 今日新闻 $date"
     } else {
         (topic + " 最新信息").take(60)
+    }
+}
+
+private fun looksCreative(goal: String): Boolean = listOf("写一篇", "写个", "写一段", "小说", "故事", "文章", "作文", "文案", "剧本", "续写", "短篇").any { goal.contains(it, true) }
+
+private fun String.endsComplete(): Boolean {
+    val c = trimEnd().lastOrNull() ?: return false
+    return "。！？…”」』.!?\"'".contains(c)
+}
+
+private fun stripOverlap(existing: String, next: String): String {
+    val tail = existing.takeLast(80)
+    for (n in minOf(80, tail.length) downTo 8) {
+        if (next.startswith(tail.takeLast(n))) return next.drop(n)
+    }
+    return next
+}
+
+private object CreativeDedup {
+    @Volatile private var lastGoal = 0
+    @Volatile private var lastAt = 0L
+
+    fun shouldGenerate(goal: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (goal.hashCode() == lastGoal && now - lastAt < 5 * 60_000L) return false
+        return true
+    }
+
+    fun mark(goal: String) {
+        lastGoal = goal.hashCode()
+        lastAt = System.currentTimeMillis()
     }
 }
