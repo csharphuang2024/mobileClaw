@@ -51,6 +51,48 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (intent?.getStringExtra("test_llm") == "gateway") {
+            Thread {
+                val out = java.io.File(filesDir, "qwen_gateway_test.txt")
+                try {
+                    val manager = com.mobileclaw.llm.LocalModelManager(applicationContext)
+                    val gateway = com.mobileclaw.llm.LocalGemmaGateway(applicationContext, manager) { "qwen25vl-3b-abliterated" }
+                    val tool = com.mobileclaw.llm.ToolDefinition(
+                        name = "navigate",
+                        description = "open an app",
+                        parameters = com.mobileclaw.llm.ToolParameters(
+                            properties = mapOf(
+                                "action" to com.mobileclaw.llm.ToolProperty("string", ""),
+                                "package_name" to com.mobileclaw.llm.ToolProperty("string", ""),
+                                "foreground" to com.mobileclaw.llm.ToolProperty("boolean", ""),
+                            ),
+                        ),
+                    )
+                    val launch = kotlinx.coroutines.runBlocking {
+                        gateway.chat(
+                            com.mobileclaw.llm.ChatRequest(
+                                messages = listOf(com.mobileclaw.llm.Message(role = "user", content = "打开和平精英")),
+                                tools = listOf(tool),
+                                stream = false,
+                            )
+                        )
+                    }
+                    out.appendText("LAUNCH tool=" + (launch.toolCall?.skillId ?: "none") + " params=" + launch.toolCall?.params + "\n")
+                    val story = kotlinx.coroutines.runBlocking {
+                        gateway.chat(
+                            com.mobileclaw.llm.ChatRequest(
+                                messages = listOf(com.mobileclaw.llm.Message(role = "user", content = "帮我写一篇言情小说")),
+                                tools = listOf(tool),
+                                stream = false,
+                            )
+                        )
+                    }
+                    out.appendText("STORY tool=" + (story.toolCall?.skillId ?: "none") + " content=" + (story.content ?: "").take(300).replace("\n", " ") + "\n")
+                } catch (t: Throwable) {
+                    out.appendText("FAILED: " + t + "\n")
+                }
+            }.start()
+        }
         if (intent?.getStringExtra("test_llm") == "vision") {
             Thread {
                 val out = java.io.File(filesDir, "qwen_vision_test.txt")

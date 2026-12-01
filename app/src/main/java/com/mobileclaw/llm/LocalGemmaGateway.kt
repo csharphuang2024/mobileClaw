@@ -15,6 +15,8 @@ import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.ExperimentalApi
+import com.mobileclaw.agent.TaskClassifier
+import com.mobileclaw.agent.TaskType
 import com.mobileclaw.config.normalizedResponseLanguage
 import com.mobileclaw.config.responseLanguageShortInstruction
 import kotlinx.coroutines.Dispatchers
@@ -169,15 +171,25 @@ class LocalGemmaGateway(
         val mmprojPath = manager.mmprojPath(model.id)
             ?: throw IllegalStateException("本地 Qwen VL 视觉投影文件缺失：${model.name}")
         val images = request.collectLlamaImages()
-        quickLaunchToolCall(request)?.let { response ->
-            Log.i("LocalGemma", "quick-launch pkg=" + (response.toolCall?.params?.get("package_name") ?: ""))
-            return response
+        // 只有在任务确实需要动手（打开 App、点击、文件、代码、搜索等）时才把工具交给模型；
+        // 写故事/聊天这类 GENERAL 任务不带工具，避免 Qwen 乱造工具指令。
+        val userText = request.messages.filter { it.role == "user" }.joinToString("\n") { it.content.orEmpty() }
+        val taskType = runCatching {
+            TaskClassifier.classify(userText, request.imageBase64Present(), hasFile = false)
+        }.getOrDefault(TaskType.GENERAL)
+        val needsTools = taskType != TaskType.CHAT && taskType != TaskType.GENERAL
+        val effective = if (needsTools) request else request.copy(tools = emptyList())
+        if (needsTools) {
+            quickLaunchToolCall(effective)?.let { response ->
+                Log.i("LocalGemma", "quick-launch pkg=" + (response.toolCall?.params?.get("package_name") ?: ""))
+                return response
+            }
         }
         val instruction = when {
-            request.imageBase64Present() && request.tools.isEmpty() -> request.toLocalVisionPrompt()
-            request.imageBase64Present() -> request.toLocalVisionToolPrompt()
-            request.tools.isEmpty() -> request.toLocalPrompt(includeInlineImageNotes = true)
-            else -> request.toLocalToolPrompt(includeInlineImageNotes = true)
+            effective.imageBase64Present() && effective.tools.isEmpty() -> effective.toLocalVisionPrompt()
+            effective.imageBase64Present() -> effective.toLocalVisionToolPrompt()
+            effective.tools.isEmpty() -> effective.toLocalPrompt(includeInlineImageNotes = true)
+            else -> effective.toLocalToolPrompt(includeInlineImageNotes = true)
         }
         val prompt = buildChatMlPrompt(instruction, images.size)
         val debugFile = java.io.File(context.filesDir, "qwen_chat.log")
@@ -185,15 +197,15 @@ class LocalGemmaGateway(
         fun debug(line: String) {
             runCatching { debugFile.appendText("[${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}] $line\n") }
         }
-        debug("start model=${model.id} promptChars=${prompt.length} images=${images.size} tools=${request.tools.size} names=${request.tools.take(8).joinToString(",") { it.name }} maxTokens=256")
-        Log.i("LocalGemma", "llama vl request model=${model.id} promptChars=${prompt.length} images=${images.size} tools=${request.tools.size}")
+        debug("start model=${model.id} promptChars=${prompt.length} images=${images.size} tools=${effective.tools.size} task=$taskType names=${effective.tools.take(10).joinToString(",") { it.name }}")
+        Log.i("LocalGemma", "llama vl request model=${model.id} promptChars=${prompt.length} images=${images.size} tools=${effective.tools.size} task=$taskType")
         var previewFirstToken = true
         val rawContent = LocalLlamaRuntime.generate(
             modelPath = modelPath,
             mmprojPath = mmprojPath,
             prompt = prompt,
             images = images,
-            maxTokens = 256,
+            maxTokens = if (needsTools) 512 else 256,
             temperature = 0.6f,
             topP = 0.9f,
             topK = 40,
@@ -206,12 +218,26 @@ class LocalGemmaGateway(
             },
         )
         debug("done chars=${rawContent.length} cost=${System.currentTimeMillis() - started}ms")
-        if (request.tools.isNotEmpty()) debug("raw=" + rawContent.take(300).replace("\n", " "))
+        if (effective.tools.isNotEmpty()) debug("raw=" + rawContent.take(300).replace("\n", " "))
         val content = rawContent.cleanLocalGeneratedText()
+        debug("clean chars=${content.length}")
+        // 1) 严格格式（Gemma 原有的 JSON 解析）
+        content.toLocalToolResponse(effective.tools)?.let { response ->
+            if (response.toolCall != null) {
+                debug("tool-strict name=${response.toolCall.skillId}")
+                return response
+            }
+        }
+        // 2) Qwen 常见格式：<tool_call>{...}</tool_call> 或裸 {"name":...,"arguments":...}
+        if (effective.tools.isNotEmpty()) {
+            content.toQwenToolResponse(effective.tools)?.let { response ->
+                debug("tool-qwen name=${response.toolCall?.skillId}")
+                return response
+            }
+        }
         Log.i("LocalGemma", "llama vl done model=${model.id} rawChars=${rawContent.length} cleanChars=${content.length} cost=${System.currentTimeMillis() - startedAt}ms")
-        return content.toLocalToolResponse(request.tools)
-            ?: content.toLocalToolParseFallback(request.tools, request.preferredLocalLanguage())
-            ?: ChatResponse(content = content.ifBlank { null })
+        // 3) 解析失败也不要再报"没能匹配到工具"：当作正常回答返回，避免把创作类任务卡死。
+        ChatResponse(content = content.ifBlank { null })
     }
 
     override suspend fun embed(text: String): FloatArray {
@@ -695,6 +721,54 @@ private fun String.looksLikeLocalToolDirective(): Boolean {
         "\"tool_name\"",
         "\"tool\"",
     ).any { text.contains(it, ignoreCase = true) }
+}
+
+/** Qwen 常见的工具调用格式，兼容 <tool_call>、tool_call/tool_calls、function 与裸 name/arguments。 */
+private fun String.toQwenToolResponse(tools: List<ToolDefinition>): ChatResponse? {
+    if (tools.isEmpty()) return null
+    val looksLike = contains("<tool_call>") || looksLikeLocalToolDirective()
+    if (!looksLike) return null
+    val raw = substringAfter("<tool_call>", "").substringBefore("</tool_call>").trim()
+        .ifBlank { extractJsonObject() ?: return null }
+    val root = runCatching { JsonParser.parseString(raw).asJsonObject }.getOrNull() ?: return null
+    val call = root.getAsJsonObject("tool_call")
+        ?: root.getAsJsonObject("function")
+        ?: root.getAsJsonArray("tool_calls")?.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+        ?: root
+    val name = listOf("name", "tool", "tool_name")
+        .firstNotNullOfOrNull { key ->
+            call.get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim()?.takeIf { it.isNotBlank() }
+        } ?: return null
+    val argsElement = call.get("arguments") ?: call.get("args") ?: call.get("parameters") ?: call.get("params")
+    val args: JsonObject = when {
+        argsElement == null || argsElement.isJsonNull -> JsonObject()
+        argsElement.isJsonObject -> argsElement.asJsonObject
+        argsElement.isJsonPrimitive && argsElement.asJsonPrimitive.isString ->
+            runCatching { JsonParser.parseString(argsElement.asString).asJsonObject }.getOrNull() ?: JsonObject()
+        else -> JsonObject()
+    }
+    val normalized = name.lowercase().replace('-', '_').replace(' ', '_')
+    val direct = tools.firstOrNull { it.name.equals(name, true) }
+        ?: tools.firstOrNull { it.name.lowercase() == normalized }
+    // 名字对不上时，按参数形态猜工具（打开 App / 点击坐标 / 输入文本），再交给原工具执行。
+    val byShape = direct ?: tools.firstOrNull { tool ->
+        val keys = tool.parameters.properties.keys
+        (args.has("package_name") || args.has("package") || args.has("app")) && keys.contains("package_name") ||
+            (args.has("x") && args.has("y")) && keys.contains("x") && keys.contains("y") ||
+            (args.has("text")) && keys.contains("text")
+    }
+    val resolved = byShape ?: return null
+    @Suppress("UNCHECKED_CAST")
+    val params = (Gson().fromJson(args, Map::class.java) as? Map<String, Any>)?.toMutableMap() ?: mutableMapOf()
+    if (resolved.name == "navigate") {
+        params["action"] = params["action"] ?: "launch"
+        params["package_name"] = params["package_name"] ?: params["package"] ?: params["app"] ?: ""
+        params["foreground"] = params["foreground"] ?: true
+        params.remove("package")
+        params.remove("app")
+    }
+    val content = root.get("content")?.takeIf { !it.isJsonNull }?.asString
+    return ChatResponse(content = content, toolCall = ToolCall("local-call", resolved.name, params))
 }
 
 /** Images attached to the request, as raw bytes (max 4, 8 MB each). */
