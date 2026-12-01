@@ -202,9 +202,9 @@ class LocalGemmaGateway(
                 newsHttp.newCall(request).execute().use { response ->
                     if (!response.isSuccessful) return@use emptyList<Pair<String, String>>()
                     val xml = response.body?.string().orEmpty()
-                    Regex("<item>([\s\S]*?)</item>").findAll(xml).map { match ->
+                    Regex("<item>([\\s\\S]*?)</item>").findAll(xml).map { match ->
                         val item = match.groupValues[1]
-                        val title = Regex("<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>").find(item)
+                        val title = Regex("<title>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</title>").find(item)
                             ?.groupValues?.get(1)?.trim().orEmpty()
                         title to ""
                     }.filter { it.first.length in 6..80 }.take(20).toList()
