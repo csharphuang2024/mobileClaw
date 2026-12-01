@@ -188,7 +188,12 @@ Java_com_mobileclaw_llm_LlamaBridge_nativeGenerate(
     bitmap_ptrs.reserve(bitmaps.size());
     for (auto * bitmap : bitmaps) bitmap_ptrs.push_back(bitmap);
 
-    int32_t rc = mtmd_tokenize(session->mctx, chunks, prompt_text.c_str(),
+    mtmd_input_text input_text;
+    input_text.text = prompt_text.c_str();
+    input_text.text_len = prompt_text.size();
+    input_text.add_special = false;
+    input_text.parse_special = true;
+    int32_t rc = mtmd_tokenize(session->mctx, chunks, &input_text,
                                bitmap_ptrs.empty() ? nullptr : bitmap_ptrs.data(),
                                bitmap_ptrs.size());
     if (rc != 0) {
