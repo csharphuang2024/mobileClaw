@@ -140,12 +140,14 @@ class LocalGemmaGateway(
         if (looksLikeToolSelector) return null
 
         // 直接用科技媒体 RSS 拿真实标题，质量比匿名搜索的站点简介好得多。
-        val headlines = fetchTechHeadlines()
+        val headlines = fetchTechHeadlines(goal)
         if (headlines.isNotEmpty()) {
             val tencentOnly = headlines.filter { it.first.contains("腾讯") }
             val picked = (if (tencentOnly.isNotEmpty()) tencentOnly else headlines).take(6)
             val title = if (tencentOnly.isNotEmpty()) "腾讯科技新闻汇总" else "今日科技新闻汇总"
-            val body = picked.joinToString("\n") { "• " + it.first }
+            val body = picked.joinToString("\n") { item ->
+                if (item.second.isBlank()) "• " + item.first else "• " + item.first + " — " + item.second
+            }
             val posted = NewsNotificationDedup.shouldPost(goal)
             if (posted) postSystemNotification(title, body)
             return if (posted) ChatResponse(content = title + "：\n" + body) else ChatResponse(content = null)
@@ -191,8 +193,15 @@ class LocalGemmaGateway(
             .build()
     }
 
-    private suspend fun fetchTechHeadlines(): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+    private suspend fun fetchTechHeadlines(goal: String): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val base = goal
+            .substringBefore("，").substringBefore(",")
+            .replace("帮我", "").replace("获取", "").replace("汇总", "").replace("今日", "").replace("今天", "")
+            .replace("新闻", "").trim()
+            .ifBlank { "腾讯科技" }
+        val query = java.net.URLEncoder.encode(base + " 科技", "UTF-8")
         val feeds = listOf(
+            "https://www.bing.com/news/search?q=" + query + "&format=RSS",
             "https://www.ithome.com/rss/",
             "https://rss.sina.com.cn/tech/rollnews.xml",
         )
@@ -206,8 +215,14 @@ class LocalGemmaGateway(
                         val item = match.groupValues[1]
                         val title = Regex("<title>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</title>").find(item)
                             ?.groupValues?.get(1)?.trim().orEmpty()
-                        title to ""
-                    }.filter { it.first.length in 6..80 }.take(20).toList()
+                        val desc = Regex("<description>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</description>", RegexOption.DOT_MATCHES_ALL)
+                            .find(item)?.groupValues?.get(1)
+                            ?.replace(Regex("(?s)<[^>]+>"), " ")
+                            ?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                            .take(120)
+                        title to desc
+                    }.filter { it.first.length in 6..80 && !it.first.contains("BingNews", true) }
+                        .take(12).toList()
                 }
             }.getOrDefault(emptyList())
             if (items.isNotEmpty()) return@withContext items
