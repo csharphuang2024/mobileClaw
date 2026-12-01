@@ -74,7 +74,7 @@ object LocalLlamaRuntime {
         withContext(Dispatchers.Default) {
             if (handle == 0L || cachedPath != modelPath || cachedMmproj != mmprojPath) {
                 if (handle != 0L) LlamaBridge.nativeFree(handle).also { handle = 0L }
-                val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+                val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
                 val loaded = LlamaBridge.nativeLoad(modelPath, mmprojPath, 6144, threads)
                 if (loaded == 0L) throw IllegalStateException("加载 Qwen VL 模型失败：$modelPath")
                 handle = loaded

@@ -133,18 +133,32 @@ class LocalGemmaGateway(
             else -> request.toLocalToolPrompt(includeInlineImageNotes = true)
         }
         val prompt = buildChatMlPrompt(instruction, images.size)
+        val debugFile = java.io.File(context.filesDir, "qwen_chat.log")
+        val started = System.currentTimeMillis()
+        fun debug(line: String) {
+            runCatching { debugFile.appendText("[${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}] $line\n") }
+        }
+        debug("start model=${model.id} promptChars=${prompt.length} images=${images.size} tools=${request.tools.size} maxTokens=256")
         Log.i("LocalGemma", "llama vl request model=${model.id} promptChars=${prompt.length} images=${images.size} tools=${request.tools.size}")
+        var previewFirstToken = true
         val rawContent = LocalLlamaRuntime.generate(
             modelPath = modelPath,
             mmprojPath = mmprojPath,
             prompt = prompt,
             images = images,
-            maxTokens = 768,
+            maxTokens = 256,
             temperature = 0.6f,
             topP = 0.9f,
             topK = 40,
-            onToken = { delta -> if (request.stream) request.onToken?.invoke(delta) },
+            onToken = { delta ->
+                if (previewFirstToken) {
+                    previewFirstToken = false
+                    debug("first token +${System.currentTimeMillis() - started}ms")
+                }
+                if (request.stream) request.onToken?.invoke(delta)
+            },
         )
+        debug("done chars=${rawContent.length} cost=${System.currentTimeMillis() - started}ms")
         val content = rawContent.cleanLocalGeneratedText()
         Log.i("LocalGemma", "llama vl done model=${model.id} rawChars=${rawContent.length} cleanChars=${content.length} cost=${System.currentTimeMillis() - startedAt}ms")
         return content.toLocalToolResponse(request.tools)
