@@ -208,6 +208,62 @@ class LocalGemmaGateway(
      * 打开/启动某个 App 这类明确指令不必绕模型：直接解析已安装应用并调用 navigate 工具，
      * 避免小模型工具调用不稳导致任务卡住。仅在没有历史工具结果时触发。
      */
+
+    private fun cleanNewsBody(raw: String): String {
+        val bad = listOf(
+            "未登录", "登录后", "请登录", "广告", "个性化", "duckduckgo", "www.", "http",
+            "cookie", "隐私", "当前您处于", "查看更多", "阅读全文",
+        )
+        val lines = raw
+            .replace(Regex("(?s)<[^>]+>"), "\n")
+            .replace("。", "\n")
+            .split('\n')
+            .map { it.replace(Regex("\\s+"), " ").trim() }
+            .filter { it.length in 8..180 }
+            .filterNot { line -> bad.any { line.contains(it, ignoreCase = true) } }
+            .distinct()
+        return lines.take(8).joinToString("\n").ifBlank { raw.take(400) }
+    }
+
+    private fun postSystemNotification(title: String, body: String): Boolean = runCatching {
+        val nm = context.getSystemService(android.app.NotificationManager::class.java)
+        if (!nm.areNotificationsEnabled()) return false
+        val channelId = "mobileclaw_news_v2"
+        val sound = android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION)
+        val attrs = android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        val channel = android.app.NotificationChannel(channelId, "MobileClaw 新闻通知", android.app.NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "新闻汇总与任务完成通知"
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0, 300, 150, 300)
+            setSound(sound, attrs)
+        }
+        nm.createNotificationChannel(channel)
+        val intent = android.content.Intent(context, com.mobileclaw.ui.MainActivity::class.java).apply {
+            action = android.content.Intent.ACTION_MAIN
+            addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+            flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = android.app.PendingIntent.getActivity(
+            context, 10086, intent,
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+        )
+        val n = androidx.core.app.NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title.take(60))
+            .setContentText(body.take(200))
+            .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(body.take(1200)))
+            .setDefaults(androidx.core.app.NotificationCompat.DEFAULT_ALL)
+            .setVibrate(longArrayOf(0, 300, 150, 300))
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        nm.notify(NEWS_NOTIFICATION_ID, n)
+        true
+    }.getOrDefault(false)
+
     private fun quickLaunchToolCall(request: ChatRequest): ChatResponse? {
         if (request.messages.any { it.role == "tool" || it.toolCalls != null }) return null
         val userText = request.messages.lastOrNull { it.role == "user" && !it.content.isNullOrBlank() }
