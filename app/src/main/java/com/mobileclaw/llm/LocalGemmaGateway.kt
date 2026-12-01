@@ -197,9 +197,9 @@ class LocalGemmaGateway(
         val base = goal
             .substringBefore("，").substringBefore(",")
             .replace("帮我", "").replace("获取", "").replace("汇总", "").replace("今日", "").replace("今天", "")
-            .replace("新闻", "").trim()
+            .replace("下", "").replace("新闻", "").trim()
             .ifBlank { "腾讯科技" }
-        val query = java.net.URLEncoder.encode(base + " 科技", "UTF-8")
+        val query = java.net.URLEncoder.encode(if (base.contains("科技")) base else base + " 科技", "UTF-8")
         val feeds = listOf(
             "https://www.bing.com/news/search?q=" + query + "&format=RSS",
             "https://www.ithome.com/rss/",
@@ -217,6 +217,7 @@ class LocalGemmaGateway(
                             ?.groupValues?.get(1)?.trim().orEmpty()
                         val desc = Regex("<description>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</description>", RegexOption.DOT_MATCHES_ALL)
                             .find(item)?.groupValues?.get(1)
+                            ?.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ")
                             ?.replace(Regex("(?s)<[^>]+>"), " ")
                             ?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
                             .take(120)
