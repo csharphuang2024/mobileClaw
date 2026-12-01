@@ -2620,6 +2620,9 @@ private fun LocalModelItem(
                     color = c.subtext,
                     fontSize = 11.sp,
                 )
+                if (model.backedUp) {
+                    Text(str(R.string.local_model_backed_up), color = c.subtext, fontSize = 11.sp)
+                }
                 if (model.supportsChatRuntime && model.supportsVision) {
                     val bundledProjector = model.runtimeNote == "llama_vl"
                     Text(

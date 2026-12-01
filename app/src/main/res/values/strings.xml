@@ -801,6 +801,7 @@ Example: "Create an expense tracker app with a database"</string>
     <string name="local_model_runtime_package">Resource pack</string>
     <string name="local_model_vision_pack">Vision resource pack</string>
     <string name="local_model_vision_ready">Vision pack installed</string>
+    <string name="local_model_backed_up">Backed up to Download/model</string>
     <string name="local_model_vision_bundled">Vision projector (mmproj) downloads with the model</string>
     <string name="local_model_vision_missing">Vision pack required for local image input</string>
     <string name="local_model_selected">Selected</string>

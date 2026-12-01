@@ -2,6 +2,7 @@ package com.mobileclaw.llm
 
 import android.content.Context
 import android.net.Uri
+import android.os.Environment
 import com.mobileclaw.vpn.AppHttpProxy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,6 +46,8 @@ data class LocalModelInfo(
     val urlMmproj: String = "",
     val sourcesMmproj: List<LocalModelSource> = emptyList(),
     val sizeMmprojBytes: Long = 0L,
+    /** True when a complete copy of this model also sits in Download/model. */
+    val backedUp: Boolean = false,
 ) {
     val modelId: String get() = "local:$id"
     val totalSizeBytes: Long get() = sizeBytes + sizeMmprojBytes
@@ -228,6 +231,11 @@ class LocalModelManager(private val context: Context) {
         val dir = File(rootDir, model.id).also { it.mkdirs() }
         val totalBytes = model.totalSizeBytes
         update(model.id) { it.copy(downloading = true, error = "", downloadProgress = 0f) }
+        val primary = File(dir, model.fileName)
+        if ((!primary.exists() || primary.length() < minimumUsableBytes(model)) && hasBackup(model) && restoreFromBackup(model)) {
+            refresh()
+            return@withContext
+        }
         runCatching {
             var baseDone = 0L
             downloadOne(
@@ -254,6 +262,7 @@ class LocalModelManager(private val context: Context) {
                 )
             }
             writeManifest(dir, File(dir, model.fileName))
+            backupModel(model)
             refresh()
         }.onFailure { e ->
             update(model.id) { it.copy(downloading = false, error = e.message ?: "Download failed") }
@@ -325,6 +334,63 @@ class LocalModelManager(private val context: Context) {
         refresh()
     }
 
+    /** Where copies live so a reinstall (or another phone) does not download them again. */
+    private val backupRoot: File
+        get() = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOAD), "model")
+
+    private fun backupFiles(model: LocalModelInfo): List<Pair<File, File>> {
+        val appDir = File(rootDir, model.id)
+        val out = File(backupRoot, model.id)
+        return buildList {
+            add(File(appDir, model.fileName) to File(out, model.fileName))
+            if (model.fileNameMmproj.isNotBlank()) {
+                add(File(appDir, model.fileNameMmproj) to File(out, model.fileNameMmproj))
+            }
+        }
+    }
+
+    fun hasBackup(model: LocalModelInfo): Boolean = runCatching {
+        backupFiles(model).all { (_, copy) ->
+            copy.exists() && copy.length() >= minimumUsableBytesFor(
+                if (copy.name == model.fileName) model.sizeBytes else model.sizeMmprojBytes
+            )
+        }
+    }.getOrDefault(false)
+
+    private fun restoreFromBackup(model: LocalModelInfo): Boolean = runCatching {
+        val appDir = File(rootDir, model.id).also { it.mkdirs() }
+        backupFiles(model).forEach { (target, copy) ->
+            val enough = when (target.name) {
+                model.fileName -> minimumUsableBytes(model)
+                else -> minimumUsableBytesFor(model.sizeMmprojBytes)
+            }
+            if (!target.exists() || target.length() < enough) {
+                val tmp = File(appDir, target.name + ".restore")
+                copy.inputStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                if (target.exists()) target.delete()
+                if (!tmp.renameTo(target)) throw IllegalStateException("Cannot restore " + target.name)
+            }
+        }
+        true
+    }.getOrDefault(false)
+
+    private fun backupModel(model: LocalModelInfo) = runCatching {
+        val outDir = File(backupRoot, model.id).also { it.mkdirs() }
+        backupFiles(model).forEach { (source, copy) ->
+            if (!source.exists() || source.length() < minimumUsableBytesFor(
+                    if (source.name == model.fileName) model.sizeBytes else model.sizeMmprojBytes
+                )
+            ) {
+                return@forEach
+            }
+            if (copy.exists() && copy.length() == source.length()) return@forEach
+            val tmp = File(outDir, copy.name + ".tmp")
+            source.inputStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+            if (copy.exists()) copy.delete()
+            if (!tmp.renameTo(copy)) throw IllegalStateException("Cannot write backup " + copy.name)
+        }
+    }
+
     private fun scan(): List<LocalModelInfo> = builtins.map { model ->
         val dir = File(rootDir, model.id)
         val file = File(dir, model.fileName)
@@ -339,6 +405,7 @@ class LocalModelManager(private val context: Context) {
             downloadProgress = progressOf(done, model.totalSizeBytes),
             downloading = false,
             error = if (!installed && (file.exists() || (mmproj?.exists() == true))) "Downloaded files are incomplete or invalid." else "",
+            backedUp = hasBackup(model),
         )
     }
 

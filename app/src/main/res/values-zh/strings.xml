@@ -801,6 +801,7 @@
     <string name="local_model_runtime_package">资源包</string>
     <string name="local_model_vision_pack">视觉资源包</string>
     <string name="local_model_vision_ready">视觉包已安装</string>
+    <string name="local_model_backed_up">已备份到 Download/model</string>
     <string name="local_model_vision_bundled">视觉投影（mmproj）随模型一起下载</string>
     <string name="local_model_vision_missing">本地图片输入需要安装视觉包</string>
     <string name="local_model_selected">当前使用</string>
