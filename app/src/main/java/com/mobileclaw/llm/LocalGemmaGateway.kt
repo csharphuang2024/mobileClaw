@@ -1,6 +1,7 @@
 package com.mobileclaw.llm
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
@@ -111,6 +112,48 @@ class LocalGemmaGateway(
     }
 
     /**
+     * 打开/启动某个 App 这类明确指令不必绕模型：直接解析已安装应用并调用 navigate 工具，
+     * 避免小模型工具调用不稳导致任务卡住。仅在没有历史工具结果时触发。
+     */
+    private fun quickLaunchToolCall(request: ChatRequest): ChatResponse? {
+        if (request.messages.any { it.role == "tool" || it.toolCalls != null }) return null
+        val userText = request.messages.lastOrNull { it.role == "user" && !it.content.isNullOrBlank() }
+            ?.content?.trim() ?: return null
+        val match = Regex("""(?:帮我|请|麻烦)?\s*(打开|启动|open|launch)\s*(.+)""", RegexOption.IGNORE_CASE)
+            .find(userText) ?: return null
+        val target = match.groupValues[2]
+            .trim()
+            .trim('“', '”', '"', '。', '！', '!', '.', ' ')
+            .substringBefore('，')
+            .substringBefore(',')
+            .trim()
+        if (target.isBlank() || target.length > 30) return null
+        val navigate = request.tools.firstOrNull { it.name == "navigate" || it.name.contains("navigate", ignoreCase = true) }
+            ?: return null
+        if (navigate.parameters.properties["package_name"] == null) return null
+        val pm = context.packageManager
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = runCatching { pm.queryIntentActivities(launcher, 0) }.getOrDefault(emptyList())
+        val candidates = apps.mapNotNull { info ->
+            val label = runCatching { info.loadLabel(pm).toString() }.getOrDefault("")
+            val pkg = info.activityInfo.packageName
+            if (pkg == context.packageName) null else Triple(label, pkg, info)
+        }
+        val hit = candidates.firstOrNull { it.first.equals(target, ignoreCase = true) }
+            ?: candidates.firstOrNull { it.first.contains(target, ignoreCase = true) }
+            ?: candidates.firstOrNull { it.second.contains(target, ignoreCase = true) }
+            ?: return null
+        return ChatResponse(
+            content = "正在打开 ${hit.first}（${hit.second}）。",
+            toolCall = ToolCall(
+                id = "local-quick-launch",
+                skillId = navigate.name,
+                params = mapOf("action" to "launch", "package_name" to hit.second, "foreground" to true),
+            ),
+        )
+    }
+
+    /**
      * Qwen2.5-VL via llama.cpp + mtmd: text and image input, streaming as tokens arrive.
      */
     private suspend fun chatWithLlama(
@@ -126,6 +169,10 @@ class LocalGemmaGateway(
         val mmprojPath = manager.mmprojPath(model.id)
             ?: throw IllegalStateException("本地 Qwen VL 视觉投影文件缺失：${model.name}")
         val images = request.collectLlamaImages()
+        quickLaunchToolCall(request)?.let { response ->
+            debug("quick-launch pkg=${response.toolCall?.params?.get("package_name")}")
+            return response
+        }
         val instruction = when {
             request.imageBase64Present() && request.tools.isEmpty() -> request.toLocalVisionPrompt()
             request.imageBase64Present() -> request.toLocalVisionToolPrompt()
@@ -138,7 +185,7 @@ class LocalGemmaGateway(
         fun debug(line: String) {
             runCatching { debugFile.appendText("[${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}] $line\n") }
         }
-        debug("start model=${model.id} promptChars=${prompt.length} images=${images.size} tools=${request.tools.size} maxTokens=256")
+        debug("start model=${model.id} promptChars=${prompt.length} images=${images.size} tools=${request.tools.size} names=${request.tools.take(8).joinToString(",") { it.name }} maxTokens=256")
         Log.i("LocalGemma", "llama vl request model=${model.id} promptChars=${prompt.length} images=${images.size} tools=${request.tools.size}")
         var previewFirstToken = true
         val rawContent = LocalLlamaRuntime.generate(
@@ -159,6 +206,7 @@ class LocalGemmaGateway(
             },
         )
         debug("done chars=${rawContent.length} cost=${System.currentTimeMillis() - started}ms")
+        if (request.tools.isNotEmpty()) debug("raw=" + rawContent.take(300).replace("\n", " "))
         val content = rawContent.cleanLocalGeneratedText()
         Log.i("LocalGemma", "llama vl done model=${model.id} rawChars=${rawContent.length} cleanChars=${content.length} cost=${System.currentTimeMillis() - startedAt}ms")
         return content.toLocalToolResponse(request.tools)
