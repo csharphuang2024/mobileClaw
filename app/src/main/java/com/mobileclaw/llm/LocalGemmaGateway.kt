@@ -217,9 +217,15 @@ class LocalGemmaGateway(
                             ?.groupValues?.get(1)?.trim().orEmpty()
                         val desc = Regex("<description>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</description>", RegexOption.DOT_MATCHES_ALL)
                             .find(item)?.groupValues?.get(1)
-                            ?.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ")
+                            ?.replace("&lt;", "<")
+                            ?.replace("&gt;", ">")
+                            ?.replace("&amp;", "&")
+                            ?.replace("&quot;", "\"")
+                            ?.replace("&#39;", "'")
+                            ?.replace("&nbsp;", " ")
                             ?.replace(Regex("(?s)<[^>]+>"), " ")
-                            ?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                            ?.replace(Regex("\\s+"), " ")
+                            ?.trim().orEmpty()
                             .take(120)
                         title to desc
                     }.filter { it.first.length in 6..80 && !it.first.contains("BingNews", true) }
