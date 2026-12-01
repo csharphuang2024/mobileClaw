@@ -103,6 +103,7 @@ import com.mobileclaw.skill.builtin.DeviceInfoSkill
 import com.mobileclaw.skill.builtin.ListFilesSkill
 import com.mobileclaw.skill.builtin.ReadFileSkill
 import com.mobileclaw.skill.builtin.ShowToastSkill
+import com.mobileclaw.skill.builtin.SendNotificationSkill
 import com.mobileclaw.skill.builtin.FetchUrlSkill
 import com.mobileclaw.skill.builtin.GameRuntimeSkill
 import com.mobileclaw.skill.builtin.GenerateDocumentSkill
