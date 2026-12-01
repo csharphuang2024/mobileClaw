@@ -3,7 +3,8 @@ project(aimllama CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -fvisibility=hidden -ffunction-sections -fdata-sections")
+set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS} -O3 -march=armv8.2-a+dotprod+fp16")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -march=armv8.2-a+dotprod+fp16 -fvisibility=hidden -ffunction-sections -fdata-sections")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # llama.cpp source is fetched into app/src/main/cpp/llama.cpp by CI (or scripts).
