@@ -39,7 +39,9 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -655,10 +657,12 @@ fun ClassicHomePage(
     onConfigureGateway: () -> Unit,
     onOpenSession: (String) -> Unit,
     onOpenGroup: (Group) -> Unit,
+    onDeleteSession: (String) -> Unit,
 ) {
     val c = LocalClawColors.current
     val isZh = LocalAppLanguage.current == "zh"
     var filter by remember { mutableStateOf("all") }
+    var deleteTarget by remember { mutableStateOf<SessionEntity?>(null) }
     val conversationItems = remember(sessions, groups, groupPreviews, isZh) {
         buildList {
             sessions.forEach { session ->
@@ -759,6 +763,12 @@ fun ClassicHomePage(
                                 }
                             },
                             showDivider = index < filteredItems.lastIndex,
+                            onLongClick = {
+                                if (item is ClassicConversationItem.Single) deleteTarget = item.session
+                            },
+                            onMore = if (item is ClassicConversationItem.Single) {
+                                { deleteTarget = item.session }
+                            } else null,
                         )
                     }
                 }
@@ -778,6 +788,32 @@ fun ClassicHomePage(
                         .zIndex(1f),
                 )
             }
+        }
+        deleteTarget?.let { target ->
+            AlertDialog(
+                onDismissRequest = { deleteTarget = null },
+                title = { Text(if (isZh) "删除会话" else "Delete chat") },
+                text = {
+                    Text(
+                        if (isZh) {
+                            "确定删除「${target.title.ifBlank { "新会话" }}」？该会话的聊天记录会一起删除，不可恢复。"
+                        } else {
+                            "Delete \"${target.title.ifBlank { "New chat" }}\"? All messages in this chat will be removed permanently."
+                        }
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        onDeleteSession(target.id)
+                        deleteTarget = null
+                    }) { Text(if (isZh) "删除" else "Delete", color = c.red) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { deleteTarget = null }) {
+                        Text(if (isZh) "取消" else "Cancel")
+                    }
+                },
+            )
         }
     }
 }
@@ -925,12 +961,15 @@ private fun ClassicConversationFilter(
 }
 
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 private fun ClassicConversationRow(
     item: ClassicConversationItem,
     index: Int,
     selected: Boolean,
     onClick: () -> Unit,
     showDivider: Boolean,
+    onLongClick: (() -> Unit)? = null,
+    onMore: (() -> Unit)? = null,
 ) {
     val c = LocalClawColors.current
     val isZh = LocalAppLanguage.current == "zh"
@@ -940,7 +979,7 @@ private fun ClassicConversationRow(
             .fillMaxWidth()
             .heightIn(min = 76.dp)
             .background(Color.Transparent)
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -992,6 +1031,19 @@ private fun ClassicConversationRow(
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (onMore != null) {
+            Text(
+                "⋯",
+                color = c.text.copy(alpha = 0.42f),
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .padding(start = 6.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onMore)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
             )
         }
     }

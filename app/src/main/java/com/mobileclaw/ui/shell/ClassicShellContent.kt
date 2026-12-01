@@ -45,6 +45,7 @@ fun ClassicShellContent(
                     vm.openGroupChat(group)
                     vm.navigate(AppPage.GROUP_CHAT)
                 },
+                onDeleteSession = { sessionId -> vm.deleteSession(sessionId) },
             )
 
             ClassicTab.WORKSPACE -> ClassicHubPage(

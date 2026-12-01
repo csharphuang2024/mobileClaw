@@ -7896,6 +7896,7 @@ $foundationalMemory
             PgyerReleaseSkill(app, userConfig),
             ClipboardSkill(),
             ShowToastSkill(),
+            SendNotificationSkill(),
             DeviceInfoSkill(),
             MemorySkill(app.semanticMemory),
             com.mobileclaw.skill.builtin.UserProfileSkill(app.semanticMemory, userConfig),

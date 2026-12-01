@@ -1,5 +1,12 @@
 package com.mobileclaw.skill.builtin
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.os.Build
+import androidx.core.app.NotificationCompat
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -94,6 +101,60 @@ class ShowToastSkill : Skill {
                 cont.resume(SkillResult(true, "Toast shown: $trimmed"))
             }
         }
+    }
+}
+
+class SendNotificationSkill : Skill {
+    override val meta = SkillMeta(
+        id = "send_notification",
+        name = "Send Notification",
+        nameZh = "发送手机通知",
+        description = "Posts a real Android system notification to the user's notification shade. Use it to report finished tasks or summaries.",
+        descriptionZh = "向状态栏发送真实的 Android 系统通知，用于汇报任务完成或摘要。",
+        parameters = listOf(
+            SkillParam("title", "string", "Notification title (short)"),
+            SkillParam("body", "string", "Notification body text (the summary)"),
+        ),
+        type = SkillType.NATIVE,
+        injectionLevel = 1,
+        isBuiltin = true,
+        categories = listOf(SkillToolCategory.SYSTEM, SkillToolCategory.CHAT),
+        tags = listOf("系统", "通知"),
+    )
+
+    override suspend fun execute(params: Map<String, Any>): SkillResult = withContext(Dispatchers.IO) {
+        runCatching {
+            val ctx = ClawApplication.instance
+            val title = (params["title"] as? String)?.takeIf { it.isNotBlank() } ?: "MobileClaw"
+            val body = (params["body"] as? String)?.takeIf { it.isNotBlank() }
+                ?: (params["message"] as? String)?.takeIf { it.isNotBlank() }
+                ?: return@runCatching SkillResult(false, "body is required")
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (!nm.areNotificationsEnabled()) {
+                return@runCatching SkillResult(false, "通知权限未开启，请在系统设置里允许 MobileClaw 发送通知")
+            }
+            val channelId = "mobileclaw_agent"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                nm.createNotificationChannel(
+                    NotificationChannel(channelId, "MobileClaw 任务通知", NotificationManager.IMPORTANCE_DEFAULT)
+                )
+            }
+            val launch = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName) ?: Intent()
+            val pi = PendingIntent.getActivity(
+                ctx, 0, launch,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val notification = NotificationCompat.Builder(ctx, channelId)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(title.take(60))
+                .setContentText(body.take(200))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body.take(1000)))
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            nm.notify(System.currentTimeMillis().toInt(), notification)
+            SkillResult(true, "通知已发送：$title")
+        }.getOrElse { SkillResult(false, it.message ?: "通知发送失败") }
     }
 }
 

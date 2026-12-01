@@ -78,6 +78,27 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     out.appendText("LAUNCH tool=" + (launch.toolCall?.skillId ?: "none") + " params=" + launch.toolCall?.params + "\n")
+                    val searchTool = com.mobileclaw.llm.ToolDefinition(
+                        name = "web_search",
+                        description = "search the web",
+                        parameters = com.mobileclaw.llm.ToolParameters(
+                            properties = mapOf(
+                                "query" to com.mobileclaw.llm.ToolProperty("string", ""),
+                                "max_results" to com.mobileclaw.llm.ToolProperty("number", ""),
+                            ),
+                            required = listOf("query"),
+                        ),
+                    )
+                    val search = kotlinx.coroutines.runBlocking {
+                        gateway.chat(
+                            com.mobileclaw.llm.ChatRequest(
+                                messages = listOf(com.mobileclaw.llm.Message(role = "user", content = "帮我获取汇总下今日腾讯科技新闻，然后发送手机通知给我")),
+                                tools = listOf(tool, searchTool),
+                                stream = false,
+                            )
+                        )
+                    }
+                    out.appendText("SEARCH tool=" + (search.toolCall?.skillId ?: "none") + " params=" + search.toolCall?.params + " content=" + (search.content ?: "").take(160).replace("\n", " ") + "\n")
                     val story = kotlinx.coroutines.runBlocking {
                         gateway.chat(
                             com.mobileclaw.llm.ChatRequest(

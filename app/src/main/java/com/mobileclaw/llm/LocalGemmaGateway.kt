@@ -349,7 +349,8 @@ private fun ChatRequest.toLocalVisionToolPrompt(): String {
         appendLine("Coordinates from screenshots are image pixels. Use visible target centers from the image for x/y; the app tools map them to device coordinates.")
         appendLine("Do not call see_screen/screenshot twice in a row unless the previous observation failed or an action changed the UI.")
         appendLine("If a tool is needed, return ONLY strict JSON in this exact shape:")
-        appendLine("""{"tool_call":{"id":"local-vlm-call","name":"tool_name","arguments":{}},"content":"short reason"}""")
+        appendLine("""{"tool_call":{"name":"tool_name","arguments":{}},"content":"short reason"}""")
+        appendLine("name 必须严格是上面列出的工具名之一；不要把工具名放进 id。")
         appendLine("If the goal is already complete, answer normally with a concise final summary and do not call tools.")
         appendLine("Do not output markdown fences, <turn>, model, user, or assistant markers.")
         appendLine()
@@ -549,7 +550,8 @@ private fun ChatRequest.toLocalToolPrompt(includeInlineImageNotes: Boolean = tru
     if (tools.isNotEmpty()) {
         appendLine("You are MobileClaw's local task model. Use tools only when necessary.")
         appendLine("If a tool is needed, return only strict JSON:")
-        appendLine("""{"tool_call":{"id":"local-call","name":"tool_name","arguments":{}},"content":"short reason"}""")
+        appendLine("""{"tool_call":{"name":"tool_name","arguments":{}},"content":"short reason"}""")
+        appendLine("name 必须严格是上面列出的工具名之一；不要把工具名放进 id，也不要省略 name。")
         appendLine("If no tool is needed, answer normally. Available tools:")
         tools.take(8).forEach { tool ->
             appendLine("- ${tool.name}: ${tool.description}")
@@ -670,7 +672,7 @@ private fun JsonObject.localToolCallObject(): JsonObject? {
 }
 
 private fun JsonObject.localToolName(): String? =
-    listOf("name", "tool", "tool_name", "function")
+    listOf("name", "tool", "tool_name", "function", "id")
         .firstNotNullOfOrNull { key ->
             get(key)
                 ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
@@ -738,7 +740,11 @@ private fun String.toQwenToolResponse(tools: List<ToolDefinition>): ChatResponse
     val name = listOf("name", "tool", "tool_name")
         .firstNotNullOfOrNull { key ->
             call.get(key)?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim()?.takeIf { it.isNotBlank() }
-        } ?: return null
+        }
+        // Qwen 经常把工具名写进 id 而漏掉 name
+        ?: call.get("id")?.takeIf { !it.isJsonNull && it.isJsonPrimitive }?.asString?.trim()
+            ?.takeIf { id -> id.isNotBlank() && tools.any { it.name.equals(id, true) } }
+        ?: return null
     val argsElement = call.get("arguments") ?: call.get("args") ?: call.get("parameters") ?: call.get("params")
     val args: JsonObject = when {
         argsElement == null || argsElement.isJsonNull -> JsonObject()
@@ -757,7 +763,11 @@ private fun String.toQwenToolResponse(tools: List<ToolDefinition>): ChatResponse
             (args.has("x") && args.has("y")) && keys.contains("x") && keys.contains("y") ||
             (args.has("text")) && keys.contains("text")
     }
-    val resolved = byShape ?: return null
+    val fuzzy = tools.map { tool ->
+        val keys = tool.parameters.properties.keys
+        tool to args.keySet().count { key -> keys.any { it.equals(key, ignoreCase = true) } }
+    }.filter { it.second > 0 }.maxByOrNull { it.second }?.first
+    val resolved = byShape ?: fuzzy ?: return null
     @Suppress("UNCHECKED_CAST")
     val params = (Gson().fromJson(args, Map::class.java) as? Map<String, Any>)?.toMutableMap() ?: mutableMapOf()
     if (resolved.name == "navigate") {
