@@ -139,12 +139,13 @@ class LocalGemmaGateway(
         }
         if (looksLikeToolSelector) return null
 
-        // 直接用科技媒体 RSS 拿真实标题，质量比匿名搜索的站点简介好得多。
-        val headlines = fetchTechHeadlines(goal)
+        // 按用户主题抓取对应的真实新闻源；不要把娱乐/体育等硬套成科技。
+        val topic = newsTopic(goal)
+        val isTech = listOf("科技", "数码", "AI", "人工智能", "腾讯", "互联网", "手机", "芯片").any { topic.contains(it, true) }
+        val headlines = fetchNewsHeadlines(topic, isTech)
         if (headlines.isNotEmpty()) {
-            val tencentOnly = headlines.filter { it.first.contains("腾讯") }
-            val picked = (if (tencentOnly.isNotEmpty()) tencentOnly else headlines).take(6)
-            val title = if (tencentOnly.isNotEmpty()) "腾讯科技新闻汇总" else "今日科技新闻汇总"
+            val picked = headlines.take(6)
+            val title = topic + "新闻汇总"
             val body = picked.joinToString("\n") { item ->
                 if (item.second.isBlank()) "• " + item.first else "• " + item.first + " — " + item.second
             }
@@ -193,18 +194,17 @@ class LocalGemmaGateway(
             .build()
     }
 
-    private suspend fun fetchTechHeadlines(goal: String): List<Pair<String, String>> = withContext(Dispatchers.IO) {
-        val base = goal
-            .substringBefore("，").substringBefore(",")
-            .replace("帮我", "").replace("获取", "").replace("汇总", "").replace("今日", "").replace("今天", "")
-            .replace("下", "").replace("新闻", "").trim()
-            .ifBlank { "腾讯科技" }
-        val query = java.net.URLEncoder.encode(if (base.contains("科技")) base else base + " 科技", "UTF-8")
-        val feeds = listOf(
-            "https://www.bing.com/news/search?q=" + query + "&format=RSS",
-            "https://www.ithome.com/rss/",
-            "https://rss.sina.com.cn/tech/rollnews.xml",
-        )
+    private suspend fun fetchNewsHeadlines(topic: String, isTech: Boolean): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val query = java.net.URLEncoder.encode(topic + " 新闻", "UTF-8")
+        val feeds = buildList {
+            add("https://www.bing.com/news/search?q=" + query + "&format=RSS")
+            if (isTech) {
+                add("https://www.ithome.com/rss/")
+                add("https://rss.sina.com.cn/tech/rollnews.xml")
+            } else if (listOf("财经", "股票", "金融", "经济").any { topic.contains(it, true) }) {
+                add("https://rss.sina.com.cn/finance/rollnews.xml")
+            }
+        }
         for (url in feeds) {
             val items = runCatching {
                 val request = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
@@ -1058,4 +1058,11 @@ private object NewsNotificationDedup {
         lastAt = now
         return true
     }
+}
+
+private fun newsTopic(goal: String): String {
+    var q = goal.substringBefore("，").substringBefore(",").substringBefore("。")
+    listOf("帮我", "请", "获取", "汇总", "下", "今日", "今天", "的", "然后", "并", "发送", "手机", "通知", "给我", "提醒", "新闻", "资讯", "一下", "看看", "看")
+        .forEach { q = q.replace(it, "") }
+    return q.trim().ifBlank { "今日" }
 }
