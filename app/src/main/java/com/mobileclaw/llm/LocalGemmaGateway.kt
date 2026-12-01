@@ -170,7 +170,7 @@ class LocalGemmaGateway(
             ?: throw IllegalStateException("本地 Qwen VL 视觉投影文件缺失：${model.name}")
         val images = request.collectLlamaImages()
         quickLaunchToolCall(request)?.let { response ->
-            debug("quick-launch pkg=${response.toolCall?.params?.get("package_name")}")
+            Log.i("LocalGemma", "quick-launch pkg=" + (response.toolCall?.params?.get("package_name") ?: ""))
             return response
         }
         val instruction = when {
