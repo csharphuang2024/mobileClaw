@@ -160,19 +160,31 @@ class LocalGemmaGateway(
             toolCall = ToolCall(
                 id = "local-news-search",
                 skillId = search.name,
-                params = mapOf("query" to query, "max_results" to 5),
+                params = mapOf("query" to query, "max_results" to 8, "engine" to "bing"),
             ),
         )
     }
 
     private fun cleanNewsBody(raw: String): String {
-        var text = raw
-            .replace(Regex("(?i)skillresult\\([^)]*\\)"), " ")
-            .replace(Regex("(?s)<[^>]+>"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-        if (text.length > 900) text = text.take(900) + "…"
-        return text
+        val bad = listOf(
+            "未登录", "登录后", "请登录", "广告", "个性化", "duckduckgo", "bing.com", "www.", "http",
+            "cookie", "隐私", "政策", "当前您处于", "查看更多", "阅读全文", "腾讯网-科技",
+            "腾讯科技的主页", "腾讯网从2003年", "区域垂直", "生活服务", "社会化媒体", "互联网媒体",
+        )
+        val lines = raw
+            .replace(Regex("(?s)<[^>]+>"), "\n")
+            .replace("。", "\n")
+            .split('\n')
+            .map { it.replace(Regex("\\s+"), " ").trim() }
+            .filter { it.length in 6..160 }
+            .filterNot { line -> bad.any { line.contains(it, ignoreCase = true) } }
+            .filterNot { line -> line.count { it.isDigit() } > line.length / 2 }
+            .distinct()
+        val numbered = lines.filter { Regex("^\\d+[.、]").containsMatchIn(it) }
+        val picked = (numbered.ifEmpty { lines }).take(6)
+        val digest = picked.joinToString("\n")
+        if (digest.length >= 30) return digest
+        return raw.replace(Regex("(?s)<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim().take(300)
     }
 
     private fun postSystemNotification(title: String, body: String): Boolean = runCatching {
@@ -941,9 +953,11 @@ private fun buildChatMlPrompt(instruction: String, imageCount: Int): String = bu
 
 private fun newsQuery(goal: String): String {
     var q = goal.substringBefore("，").substringBefore(",").substringBefore("。")
-    listOf("帮我", "请", "获取", "汇总", "下", "今日", "今天", "的", "然后", "并", "发送", "手机", "通知", "给我", "提醒")
+    listOf("帮我", "请", "获取", "汇总", "下", "今日", "今天", "的", "然后", "并", "发送", "手机", "通知", "给我", "提醒", "新闻")
         .forEach { q = q.replace(it, "") }
-    return q.trim().ifBlank { "腾讯科技今日新闻" }.take(40)
+    val base = q.trim().ifBlank { "腾讯科技" }
+    val date = java.text.SimpleDateFormat("M月d日", java.util.Locale.CHINA).format(java.util.Date())
+    return "$base 今日新闻 $date".take(60)
 }
 
 /** 调用要有必需参数才算有效，避免空参数工具（如 web_browse 没 url）反复失败。 */
