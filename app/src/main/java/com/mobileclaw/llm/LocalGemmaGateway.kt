@@ -125,7 +125,8 @@ class LocalGemmaGateway(
         val wantsNotify = goal.contains("通知") || goal.contains("提醒")
         if (!wantsNews || !wantsNotify) return null
         val search = request.tools.firstOrNull { it.name == "web_search" } ?: return null
-        val notify = request.tools.firstOrNull { it.name == "send_notification" } ?: return null
+        val notify = request.tools.firstOrNull { it.name == "send_notification" }
+            ?: request.tools.firstOrNull { it.name == "show_toast" }
 
         val historyText = request.messages.dropLast(1).joinToString("\n") { it.content.orEmpty() }
         val alreadyNotified = request.messages.any { message ->
@@ -138,13 +139,17 @@ class LocalGemmaGateway(
                 .firstOrNull { it.contains("http", true) || it.contains("搜索结果") }
         if (!resultMessage.isNullOrBlank() && resultMessage.length > 40) {
             val body = resultMessage.replace(Regex("\\s+"), " ").trim().take(600)
+            if (notify == null) {
+                return ChatResponse(content = "今日腾讯科技新闻汇总：$body")
+            }
+            val params = if (notify.name == "show_toast") {
+                mapOf("message" to body)
+            } else {
+                mapOf("title" to "腾讯科技新闻汇总", "body" to body)
+            }
             return ChatResponse(
                 content = "正在发送通知",
-                toolCall = ToolCall(
-                    id = "local-news-notify",
-                    skillId = notify.name,
-                    params = mapOf("title" to "腾讯科技新闻汇总", "body" to body),
-                ),
+                toolCall = ToolCall(id = "local-news-notify", skillId = notify.name, params = params),
             )
         }
 
@@ -255,7 +260,7 @@ class LocalGemmaGateway(
             mmprojPath = mmprojPath,
             prompt = prompt,
             images = images,
-            maxTokens = if (needsTools) 512 else 256,
+            maxTokens = if (needsTools) 1024 else 256,
             temperature = 0.6f,
             topP = 0.9f,
             topK = 40,
@@ -286,7 +291,14 @@ class LocalGemmaGateway(
             }
         }
         Log.i("LocalGemma", "llama vl done model=${model.id} rawChars=${rawContent.length} cleanChars=${content.length} cost=${System.currentTimeMillis() - startedAt}ms")
-        // 3) 解析失败也不要再报"没能匹配到工具"：当作正常回答返回，避免把创作类任务卡死。
+        // 3) 看起来是工具指令但解析失败：不要把一大段原始 JSON 当回答显示，给一句可继续的提示。
+        if (content.looksLikeLocalToolDirective()) {
+            debug("tool-parse-failed")
+            return ChatResponse(
+                content = "这次生成的工具参数不完整，已跳过。请再说一次，或把任务拆成一步。",
+                finishReason = "tool_parse_failed",
+            )
+        }
         return ChatResponse(content = content.ifBlank { null })
     }
 
@@ -401,6 +413,7 @@ private fun ChatRequest.toLocalVisionToolPrompt(): String {
         appendLine("If a tool is needed, return ONLY strict JSON in this exact shape:")
         appendLine("""{"tool_call":{"name":"tool_name","arguments":{}},"content":"short reason"}""")
         appendLine("name 必须严格是上面列出的工具名之一；不要把工具名放进 id。")
+        appendLine("搜索/新闻一律用 web_search(query=...)，不要用 web_browse 自己拼 API 地址；web_browse 只在用户给出具体网址时用，并且必须带 url。工具参数要简短，不要输出超长 URL。同一工具失败或没有新参数时不要重复调用。")
         appendLine("If the goal is already complete, answer normally with a concise final summary and do not call tools.")
         appendLine("Do not output markdown fences, <turn>, model, user, or assistant markers.")
         appendLine()

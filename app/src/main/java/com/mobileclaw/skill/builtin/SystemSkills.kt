@@ -114,7 +114,7 @@ class SendNotificationSkill : Skill {
             SkillParam("body", "string", "Notification body text (the summary)"),
         ),
         type = SkillType.NATIVE,
-        injectionLevel = 1,
+        injectionLevel = 0,
         isBuiltin = true,
         categories = listOf(SkillToolCategory.SYSTEM, SkillToolCategory.CHAT),
         tags = listOf("系统", "通知"),
