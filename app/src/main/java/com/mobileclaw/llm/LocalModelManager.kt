@@ -336,7 +336,7 @@ class LocalModelManager(private val context: Context) {
 
     /** Where copies live so a reinstall (or another phone) does not download them again. */
     private val backupRoot: File
-        get() = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOAD), "model")
+        get() = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "model")
 
     private fun backupFiles(model: LocalModelInfo): List<Pair<File, File>> {
         val appDir = File(rootDir, model.id)
