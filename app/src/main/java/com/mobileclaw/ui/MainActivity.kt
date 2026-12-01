@@ -6,6 +6,7 @@ import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -50,6 +51,28 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        if (intent?.getStringExtra("test_llm") == "qwen") {
+            Log.i("QwenTest", "start")
+            Thread {
+                try {
+                    val dir = java.io.File(filesDir, "models/qwen25vl-3b-abliterated")
+                    val prompt = "<|im_start|>user\n你好，用一句话介绍你自己<|im_end|>\n<|im_start|>assistant\n"
+                    val t0 = System.currentTimeMillis()
+                    val text = kotlinx.coroutines.runBlocking {
+                        com.mobileclaw.llm.LocalLlamaRuntime.generate(
+                            java.io.File(dir, "ggml-model-Q4_K_M.gguf").absolutePath,
+                            java.io.File(dir, "mmproj-ggml-model-f16.gguf").absolutePath,
+                            prompt,
+                            emptyList(),
+                            32,
+                        )
+                    }
+                    Log.i("QwenTest", "RESULT " + (System.currentTimeMillis() - t0) + "ms: " + text)
+                } catch (t: Throwable) {
+                    Log.e("QwenTest", "FAILED", t)
+                }
+            }.start()
+        }
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         readDebugIntent(intent)
