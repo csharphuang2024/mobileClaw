@@ -122,6 +122,7 @@ Java_com_mobileclaw_llm_LlamaBridge_nativeLoad(
     mtmd_params.n_threads = threads;
     mtmd_params.print_timings = false;
     mtmd_params.media_marker = mtmd_default_marker();
+    mtmd_params.image_max_tokens = 1280;
     session->mctx = mtmd_init_from_file(mmproj_path.c_str(), session->model, mtmd_params);
     if (session->mctx == nullptr) {
         LOGE("load mmproj failed: %s", mmproj_path.c_str());

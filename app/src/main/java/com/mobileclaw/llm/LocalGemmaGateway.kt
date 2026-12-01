@@ -1,6 +1,8 @@
 package com.mobileclaw.llm
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.Log
 import com.google.gson.Gson
@@ -641,10 +643,26 @@ private fun ChatRequest.collectLlamaImages(): List<ByteArray> {
         val payload = raw.substringAfter(',', raw)
         val bytes = runCatching { Base64.decode(payload, Base64.DEFAULT) }.getOrNull() ?: continue
         if (bytes.size > 8 * 1024 * 1024) continue
-        out.add(bytes)
+        out.add(downscaleLlamaImage(bytes))
         if (out.size >= 4) break
     }
     return out
+}
+
+/** Keeps vision tokens (and memory) bounded: longest side 1280 px, JPEG. */
+private fun downscaleLlamaImage(bytes: ByteArray, maxSide: Int = 1280): ByteArray {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return bytes
+    if (bounds.outWidth <= maxSide && bounds.outHeight <= maxSide) return bytes
+    val scale = minOf(maxSide.toFloat() / bounds.outWidth, maxSide.toFloat() / bounds.outHeight)
+    val sample = Integer.highestOneBit((1f / scale).toInt().coerceAtLeast(1))
+    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return bytes
+    val out = java.io.ByteArrayOutputStream()
+    bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+    bitmap.recycle()
+    return out.toByteArray()
 }
 
 /** Qwen2.5-VL ChatML prompt; one media marker per image, replaced by mtmd with vision tokens. */
