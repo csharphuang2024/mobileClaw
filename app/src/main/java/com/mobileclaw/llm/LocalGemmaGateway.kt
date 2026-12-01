@@ -118,68 +118,60 @@ class LocalGemmaGateway(
      * “搜新闻 + 发通知”改成确定性流程：先 web_search，拿到结果后直接 send_notification，
      * 不再让小模型反复选择工具。只对同时包含新闻/资讯和通知的目标生效。
      */
-    private suspend fun deterministicNewsNotification(
+    private suspend fun deterministicResearch(
         request: ChatRequest,
         modelPath: String,
         mmprojPath: String,
     ): ChatResponse? {
         val goal = request.messages.firstOrNull { it.role == "user" && !it.content.isNullOrBlank() }
             ?.content ?: return null
-        val wantsNews = listOf("新闻", "资讯", "热点", "报道").any { goal.contains(it) }
+        if (!looksLikeResearch(goal)) return null
         val wantsNotify = goal.contains("通知") || goal.contains("提醒")
-        if (!wantsNews || !wantsNotify) return null
 
-        val looksLikeToolSelector = request.messages.any { message ->
-            message.role == "system" && (
-                message.content?.contains("Select the smallest useful MobileClaw tool set", ignoreCase = true) == true ||
-                    message.content?.contains("tool set for the current execution goal", ignoreCase = true) == true
-                )
-        }
-        if (looksLikeToolSelector) return null
-
-        val topic = newsTopic(goal)
         val toolObservation = request.messages.lastOrNull { message ->
             message.role == "tool" && (message.content?.length ?: 0) > 60
         }?.content
 
         if (!toolObservation.isNullOrBlank()) {
-            // 不写死来源：用本地模型对“搜索到的网页结果”做筛选、去重、去广告，再发通知。
-            val digest = summarizeNews(topic, toolObservation, modelPath, mmprojPath)
+            val digest = summarizeResearch(goal, toolObservation, modelPath, mmprojPath)
                 .ifBlank { cleanNewsBody(toolObservation) }
                 .replace(Regex("\\n{2,}"), "\n")
                 .trim()
             if (digest.length < 20) return null
-            val posted = NewsNotificationDedup.shouldPost(goal)
-            if (posted) postSystemNotification(topic + "新闻汇总", digest)
-            return if (posted) ChatResponse(content = topic + "新闻汇总：\n" + digest) else ChatResponse(content = null)
+            if (wantsNotify) {
+                val topic = researchTopic(goal)
+                val posted = NewsNotificationDedup.shouldPost(goal)
+                if (posted) postSystemNotification(topic + "汇总", digest)
+                return if (posted) ChatResponse(content = digest) else ChatResponse(content = null)
+            }
+            return ChatResponse(content = digest)
         }
 
         val search = request.tools.firstOrNull { it.name == "web_search" } ?: return null
-        val date = java.text.SimpleDateFormat("M月d日", java.util.Locale.CHINA).format(java.util.Date())
-        val query = topic + " 今日新闻 " + date
         return ChatResponse(
-            content = "正在搜索新闻",
+            content = "正在查找资料",
             toolCall = ToolCall(
-                id = "local-news-search",
+                id = "local-research-search",
                 skillId = search.name,
-                params = mapOf("query" to query, "max_results" to 8, "engine" to "auto"),
+                params = mapOf("query" to researchQuery(goal), "max_results" to 8, "engine" to "auto"),
             ),
         )
     }
 
-    private suspend fun summarizeNews(
-        topic: String,
+    private suspend fun summarizeResearch(
+        goal: String,
         raw: String,
         modelPath: String,
         mmprojPath: String,
     ): String = runCatching {
         val instruction = buildString {
-            appendLine("你是新闻编辑。下面是围绕“$topic”的网页搜索结果。")
+            appendLine("你是研究助理。用户目标：$goal")
+            appendLine("下面是网页搜索结果。")
             appendLine("请完成：")
-            appendLine("1. 只保留与“$topic”直接相关、看起来是真实新闻的内容；")
+            appendLine("1. 只保留与用户目标直接相关、真实可靠的内容；")
             appendLine("2. 删除广告、登录提示、Cookie、站点介绍、导航、评论、无关链接；")
-            appendLine("3. 合并重复报道，保留最新、最具体的事实；")
-            appendLine("4. 输出 3-5 条，每行以“• ”开头，每条不超过 60 字，不要编造；")
+            appendLine("3. 合并重复内容，保留最新、最具体的事实；")
+            appendLine("4. 直接给出整理后的结果，3-5 条，每行以“• ”开头，每条不超过 60 字，不要编造；")
             appendLine("5. 如果没有任何可靠内容，只输出“未找到相关新闻”。")
             appendLine()
             appendLine("搜索结果：")
@@ -323,7 +315,8 @@ class LocalGemmaGateway(
         val taskType = runCatching {
             TaskClassifier.classify(userText, request.imageBase64Present(), hasFile = false)
         }.getOrDefault(TaskType.GENERAL)
-        val needsTools = taskType != TaskType.CHAT && taskType != TaskType.GENERAL
+        val currentGoalForResearch = request.messages.firstOrNull { it.role == "user" && !it.content.isNullOrBlank() }?.content.orEmpty()
+        val needsTools = taskType != TaskType.CHAT && taskType != TaskType.GENERAL || looksLikeResearch(currentGoalForResearch)
         // 只按“本轮用户目标”判断，不扫描历史会话；没明确要通知就不把通知工具给模型。
         val currentGoal = request.messages.firstOrNull { it.role == "user" && !it.content.isNullOrBlank() }
             ?.content.orEmpty()
@@ -333,7 +326,7 @@ class LocalGemmaGateway(
         }
         val effective = if (needsTools) request.copy(tools = modelTools) else request.copy(tools = emptyList())
         if (needsTools) {
-            deterministicNewsNotification(effective, modelPath, mmprojPath)?.let { response ->
+            deterministicResearch(effective, modelPath, mmprojPath)?.let { response ->
                 Log.i("LocalGemma", "news-flow step=" + (response.toolCall?.skillId ?: "done"))
                 return response
             }
@@ -1031,4 +1024,28 @@ private fun newsTopic(goal: String): String {
     listOf("帮我", "请", "获取", "汇总", "下", "今日", "今天", "的", "然后", "并", "发送", "手机", "通知", "给我", "提醒", "新闻", "资讯", "一下", "看看", "看")
         .forEach { q = q.replace(it, "") }
     return q.trim().ifBlank { "今日" }
+}
+
+private fun looksLikeResearch(goal: String): Boolean {
+    val keys = listOf("新闻", "资讯", "热点", "报道", "搜索", "搜一下", "查一下", "查查", "最新", "汇总", "整理", "资料", "帮我看看", "帮我查")
+    if (!keys.any { goal.contains(it) }) return false
+    if (goal.length < 6) return false
+    return true
+}
+
+private fun researchTopic(goal: String): String {
+    var q = goal.substringBefore("，").substringBefore(",").substringBefore("。")
+    listOf("帮我", "请", "查看", "看一下", "看看", "获取", "汇总", "整理", "一下", "下", "今日", "今天", "的", "然后", "并", "发送", "手机", "通知", "给我", "提醒", "新闻", "资讯", "热点", "报道", "搜索", "查一下", "最新")
+        .forEach { q = q.replace(it, "") }
+    return q.trim().ifBlank { "今日" }
+}
+
+private fun researchQuery(goal: String): String {
+    val topic = researchTopic(goal)
+    val date = java.text.SimpleDateFormat("M月d日", java.util.Locale.CHINA).format(java.util.Date())
+    return if (goal.contains("新闻") || goal.contains("资讯") || goal.contains("热点")) {
+        "$topic 今日新闻 $date"
+    } else {
+        (topic + " 最新信息").take(60)
+    }
 }
