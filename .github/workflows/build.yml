@@ -34,13 +34,20 @@ jobs:
       - name: Export Chaquopy build Python
         run: echo "CHAQUOPY_BUILD_PYTHON=$(command -v python3.11 || command -v python3)" >> "$GITHUB_ENV"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK
+      - name: Install Android SDK, NDK and CMake
         run: |
-          sdkmanager "ndk;25.1.8937393"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/25.1.8937393" >> $GITHUB_ENV
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER=$(ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973" "cmake;3.22.1" > /dev/null
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Fetch llama.cpp (mtmd, arm64)
+        run: |
+          curl -sL -o "$RUNNER_TEMP/llama.tar.gz" \
+            https://github.com/ggml-org/llama.cpp/archive/refs/tags/v1.1.0.tar.gz
+          mkdir -p app/src/main/cpp/llama.cpp
+          tar xzf "$RUNNER_TEMP/llama.tar.gz" -C app/src/main/cpp/llama.cpp --strip-components=1
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew

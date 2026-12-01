@@ -47,6 +47,9 @@ class LocalGemmaGateway(
         if (request.imageBase64Present() && !model.supportsVision) {
             throw IllegalStateException("Selected local model does not support vision input: ${model.name}")
         }
+        if (model.runtimeNote == "llama_vl") {
+            return@withContext chatWithLlama(request, model, startedAt)
+        }
         val visionPath = if (request.imageBase64Present()) manager.visionModelPathFor(modelId) else null
         if (request.imageBase64Present() && visionPath == null) {
             val resource = manager.visionResourceFor(modelId)
@@ -101,6 +104,48 @@ class LocalGemmaGateway(
         val content = rawContent.cleanLocalGeneratedText()
         Log.i("LocalGemma", "request done model=$modelId rawChars=${rawContent.length} cleanChars=${content.length} cost=${System.currentTimeMillis() - startedAt}ms")
         content.toLocalToolResponse(request.tools)
+            ?: content.toLocalToolParseFallback(request.tools, request.preferredLocalLanguage())
+            ?: ChatResponse(content = content.ifBlank { null })
+    }
+
+    /**
+     * Qwen2.5-VL via llama.cpp + mtmd: text and image input, streaming as tokens arrive.
+     */
+    private suspend fun chatWithLlama(
+        request: ChatRequest,
+        model: LocalModelInfo,
+        startedAt: Long,
+    ): ChatResponse {
+        if (!LlamaBridge.available) {
+            throw IllegalStateException("llama.cpp 原生库不可用（当前 APK 只支持 arm64-v8a）")
+        }
+        val modelPath = manager.modelPath(model.id)
+            ?: throw IllegalStateException("本地 Qwen VL 模型未安装完整（缺少模型文件）：${model.name}")
+        val mmprojPath = manager.mmprojPath(model.id)
+            ?: throw IllegalStateException("本地 Qwen VL 视觉投影文件缺失：${model.name}")
+        val images = request.collectLlamaImages()
+        val instruction = when {
+            request.imageBase64Present() && request.tools.isEmpty() -> request.toLocalVisionPrompt()
+            request.imageBase64Present() -> request.toLocalVisionToolPrompt()
+            request.tools.isEmpty() -> request.toLocalPrompt(includeInlineImageNotes = true)
+            else -> request.toLocalToolPrompt(includeInlineImageNotes = true)
+        }
+        val prompt = buildChatMlPrompt(instruction, images.size)
+        Log.i("LocalGemma", "llama vl request model=${model.id} promptChars=${prompt.length} images=${images.size} tools=${request.tools.size}")
+        val rawContent = LocalLlamaRuntime.generate(
+            modelPath = modelPath,
+            mmprojPath = mmprojPath,
+            prompt = prompt,
+            images = images,
+            maxTokens = 768,
+            temperature = 0.6f,
+            topP = 0.9f,
+            topK = 40,
+            onToken = { delta -> if (request.stream) request.onToken?.invoke(delta) },
+        )
+        val content = rawContent.cleanLocalGeneratedText()
+        Log.i("LocalGemma", "llama vl done model=${model.id} rawChars=${rawContent.length} cleanChars=${content.length} cost=${System.currentTimeMillis() - startedAt}ms")
+        return content.toLocalToolResponse(request.tools)
             ?: content.toLocalToolParseFallback(request.tools, request.preferredLocalLanguage())
             ?: ChatResponse(content = content.ifBlank { null })
     }
@@ -586,4 +631,31 @@ private fun String.looksLikeLocalToolDirective(): Boolean {
         "\"tool_name\"",
         "\"tool\"",
     ).any { text.contains(it, ignoreCase = true) }
+}
+
+/** Images attached to the request, as raw bytes (max 4, 8 MB each). */
+private fun ChatRequest.collectLlamaImages(): List<ByteArray> {
+    val out = ArrayList<ByteArray>()
+    for (message in messages) {
+        val raw = message.imageBase64?.takeIf { it.isNotBlank() } ?: continue
+        val payload = raw.substringAfter(',', raw)
+        val bytes = runCatching { Base64.decode(payload, Base64.DEFAULT) }.getOrNull() ?: continue
+        if (bytes.size > 8 * 1024 * 1024) continue
+        out.add(bytes)
+        if (out.size >= 4) break
+    }
+    return out
+}
+
+/** Qwen2.5-VL ChatML prompt; one media marker per image, replaced by mtmd with vision tokens. */
+private fun buildChatMlPrompt(instruction: String, imageCount: Int): String = buildString {
+    append("<|im_start|>system\n")
+    append("You are MobileClaw's local Qwen2.5-VL assistant. Follow the instructions in the user message. ")
+    append("Answer in the requested language; use tools only when they are needed and follow the output format the instructions ask for.\n")
+    append("<|im_end|>\n<|im_start|>user\n")
+    repeat(imageCount) {
+        append(LlamaBridge.MEDIA_MARKER).append('\n')
+    }
+    append(instruction.trim())
+    append("\n<|im_end|>\n<|im_start|>assistant\n")
 }

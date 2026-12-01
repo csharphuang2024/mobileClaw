@@ -112,9 +112,22 @@ kapt {
 android {
     namespace = "com.mobileclaw"
     compileSdk = 35
+    ndkVersion = "27.0.12077973"
+
+    signingConfigs {
+        val communityKey = rootProject.file("keystore/mobileclaw-release.jks")
+        if (communityKey.exists()) {
+            create("community") {
+                storeFile = communityKey
+                storePassword = "aimbuddy-release"
+                keyAlias = "aimbuddy"
+                keyPassword = "aimbuddy-release"
+            }
+        }
+    }
 
     defaultConfig {
-        applicationId = "com.mobileclaw"
+        applicationId = "com.mobileclaw.vl"
         minSdk = 30
         targetSdk = 35
         versionCode = gitVersionCode
@@ -135,12 +148,23 @@ android {
         buildConfigField("String", "PGYER_USER_KEY", localOrEnvBuildConfigString("pgyer.user_key", "PGYER_USER_KEY"))
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += listOf("arm64-v8a")
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags += "-std=c++17"
+                arguments += "-DANDROID_STL=c++_static"
+            }
         }
     }
 
     buildTypes {
+        debug {
+            signingConfigs.findByName("community")?.let { signingConfig = it }
+        }
         release {
+            signingConfigs.findByName("community")?.let { signingConfig = it }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -161,6 +185,13 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     packaging {

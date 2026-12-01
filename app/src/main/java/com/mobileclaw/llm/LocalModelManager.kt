@@ -40,8 +40,18 @@ data class LocalModelInfo(
     val downloadProgress: Float = 0f,
     val downloading: Boolean = false,
     val error: String = "",
+    /** Optional second file (e.g. a vision projector for a GGUF VLM). */
+    val fileNameMmproj: String = "",
+    val urlMmproj: String = "",
+    val sourcesMmproj: List<LocalModelSource> = emptyList(),
+    val sizeMmprojBytes: Long = 0L,
 ) {
     val modelId: String get() = "local:$id"
+    val totalSizeBytes: Long get() = sizeBytes + sizeMmprojBytes
+    val downloadSourcesMmproj: List<LocalModelSource>
+        get() = sourcesMmproj.ifEmpty {
+            if (urlMmproj.isBlank()) emptyList() else listOf(LocalModelSource("modelscope", "ModelScope", urlMmproj))
+        }
     val isVisionResource: Boolean get() = !supportsChatRuntime && supportsVision && fileName.endsWith(".task")
     val downloadSources: List<LocalModelSource>
         get() = sources.ifEmpty { listOf(LocalModelSource("huggingface", "Hugging Face", url)) }
@@ -133,6 +143,30 @@ class LocalModelManager(private val context: Context) {
             supportsAudio = true,
             supportsChatRuntime = false,
             runtimeNote = "web.task",
+        ),
+        LocalModelInfo(
+            id = "qwen25vl-3b-abliterated",
+            name = "Qwen2.5-VL 3B Abliterated (GGUF)",
+            family = "Qwen2.5-VL 3B",
+            fileName = "ggml-model-Q4_K_M.gguf",
+            url = "https://modelscope.cn/models/huihui-ai/Qwen2.5-VL-3B-Instruct-abliterated/resolve/master/GGUF/ggml-model-Q4_K_M.gguf",
+            sources = listOf(
+                LocalModelSource("modelscope", "ModelScope", "https://modelscope.cn/models/huihui-ai/Qwen2.5-VL-3B-Instruct-abliterated/resolve/master/GGUF/ggml-model-Q4_K_M.gguf"),
+                LocalModelSource("huggingface", "Hugging Face", "https://huggingface.co/mradermacher/Qwen2.5-VL-3B-Instruct-abliterated-GGUF/resolve/main/Qwen2.5-VL-3B-Instruct-abliterated.Q4_K_M.gguf"),
+            ),
+            sizeBytes = 1_929_902_464L,
+            minRamGb = 8,
+            recommendedRamGb = 12,
+            supportsText = true,
+            supportsVision = true,
+            supportsChatRuntime = true,
+            runtimeNote = "llama_vl",
+            fileNameMmproj = "mmproj-ggml-model-f16.gguf",
+            urlMmproj = "https://modelscope.cn/models/huihui-ai/Qwen2.5-VL-3B-Instruct-abliterated/resolve/master/GGUF/mmproj-ggml-model-f16.gguf",
+            sourcesMmproj = listOf(
+                LocalModelSource("modelscope", "ModelScope", "https://modelscope.cn/models/huihui-ai/Qwen2.5-VL-3B-Instruct-abliterated/resolve/master/GGUF/mmproj-ggml-model-f16.gguf"),
+            ),
+            sizeMmprojBytes = 1_338_428_128L,
         )
     )
 
@@ -154,9 +188,17 @@ class LocalModelManager(private val context: Context) {
         return null
     }
 
+    fun mmprojPath(id: String): String? {
+        val normalized = id.removePrefix("local:")
+        val model = models.value.firstOrNull { it.id == normalized && it.installed } ?: return null
+        if (model.fileNameMmproj.isBlank()) return null
+        return File(File(rootDir, model.id), model.fileNameMmproj).takeIf { it.exists() }?.absolutePath
+    }
+
     fun visionModelPathFor(id: String): String? {
         val selected = modelInfo(id.removePrefix("local:")) ?: return null
         if (!selected.supportsVision) return null
+        if (selected.runtimeNote == "llama_vl") return mmprojPath(selected.id)
         if (selected.isVisionResource) {
             return selected.path.takeIf { selected.installed && it.isNotBlank() }
         }
@@ -183,44 +225,83 @@ class LocalModelManager(private val context: Context) {
 
     suspend fun download(id: String, token: String = "", sourceUrl: String = "") = withContext(Dispatchers.IO) {
         val model = builtins.firstOrNull { it.id == id } ?: return@withContext
-        val downloadUrl = sourceUrl.ifBlank { model.downloadSources.firstOrNull()?.url ?: model.url }
         val dir = File(rootDir, model.id).also { it.mkdirs() }
-        val target = File(dir, model.fileName)
-        val tmp = File(dir, "${model.fileName}.download")
-        update(model.id) { it.copy(downloading = true, error = "", downloadProgress = progressOf(tmp.length(), model.sizeBytes)) }
+        val totalBytes = model.totalSizeBytes
+        update(model.id) { it.copy(downloading = true, error = "", downloadProgress = 0f) }
         runCatching {
-            val existing = tmp.takeIf { it.exists() }?.length() ?: 0L
-            val reqBuilder = Request.Builder().url(downloadUrl)
-            if (existing > 0) reqBuilder.header("Range", "bytes=$existing-")
-            if (token.isNotBlank() && downloadUrl.contains("huggingface.co")) {
-                reqBuilder.header("Authorization", "Bearer $token")
+            var baseDone = 0L
+            downloadOne(
+                model = model,
+                dir = dir,
+                fileName = model.fileName,
+                url = sourceUrl.ifBlank { model.downloadSources.firstOrNull()?.url ?: model.url },
+                expectedBytes = model.sizeBytes,
+                token = token,
+                baseDone = baseDone,
+                totalBytes = totalBytes,
+            )
+            baseDone += model.sizeBytes
+            if (model.fileNameMmproj.isNotBlank()) {
+                downloadOne(
+                    model = model,
+                    dir = dir,
+                    fileName = model.fileNameMmproj,
+                    url = model.downloadSourcesMmproj.firstOrNull()?.url ?: model.urlMmproj,
+                    expectedBytes = model.sizeMmprojBytes,
+                    token = token,
+                    baseDone = baseDone,
+                    totalBytes = totalBytes,
+                )
             }
-            client.newCall(reqBuilder.build()).execute().use { response ->
-                if (!response.isSuccessful && response.code != 206) {
-                    throw IllegalStateException("Download failed: HTTP ${response.code}")
-                }
-                val body = response.body ?: throw IllegalStateException("Empty response body")
-                java.io.FileOutputStream(tmp, existing > 0 && response.code == 206).use { out ->
-                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-                    var downloaded = if (existing > 0 && response.code == 206) existing else 0L
-                    body.byteStream().use { input ->
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            out.write(buffer, 0, read)
-                            downloaded += read
-                            update(model.id) { it.copy(downloadProgress = progressOf(downloaded, model.sizeBytes), downloading = true) }
-                        }
-                    }
-                }
-            }
-            if (target.exists()) target.delete()
-            tmp.renameTo(target)
-            writeManifest(dir, target)
+            writeManifest(dir, File(dir, model.fileName))
             refresh()
         }.onFailure { e ->
             update(model.id) { it.copy(downloading = false, error = e.message ?: "Download failed") }
         }
+    }
+
+    private suspend fun downloadOne(
+        model: LocalModelInfo,
+        dir: File,
+        fileName: String,
+        url: String,
+        expectedBytes: Long,
+        token: String,
+        baseDone: Long,
+        totalBytes: Long,
+    ) {
+        val target = File(dir, fileName)
+        if (target.exists() && target.length() >= minimumUsableBytesFor(expectedBytes)) return
+        val tmp = File(dir, "$fileName.download")
+        val existing = tmp.takeIf { it.exists() }?.length() ?: 0L
+        val reqBuilder = Request.Builder().url(url)
+        if (existing > 0) reqBuilder.header("Range", "bytes=$existing-")
+        if (token.isNotBlank() && url.contains("huggingface.co")) {
+            reqBuilder.header("Authorization", "Bearer $token")
+        }
+        client.newCall(reqBuilder.build()).execute().use { response ->
+            if (!response.isSuccessful && response.code != 206) {
+                throw IllegalStateException("Download failed: HTTP ${response.code}")
+            }
+            val body = response.body ?: throw IllegalStateException("Empty response body")
+            java.io.FileOutputStream(tmp, existing > 0 && response.code == 206).use { out ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                var downloaded = if (existing > 0 && response.code == 206) existing else 0L
+                body.byteStream().use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        out.write(buffer, 0, read)
+                        downloaded += read
+                        update(model.id) {
+                            it.copy(downloadProgress = progressOf(baseDone + downloaded, totalBytes), downloading = true)
+                        }
+                    }
+                }
+            }
+        }
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) throw IllegalStateException("Cannot move downloaded file into place")
     }
 
     suspend fun importModel(id: String, uri: Uri) = withContext(Dispatchers.IO) {
@@ -245,16 +326,24 @@ class LocalModelManager(private val context: Context) {
     }
 
     private fun scan(): List<LocalModelInfo> = builtins.map { model ->
-        val file = File(File(rootDir, model.id), model.fileName)
-        val installed = file.exists() && file.length() >= minimumUsableBytes(model)
+        val dir = File(rootDir, model.id)
+        val file = File(dir, model.fileName)
+        val primaryOk = file.exists() && file.length() >= minimumUsableBytes(model)
+        val mmproj = if (model.fileNameMmproj.isBlank()) null else File(dir, model.fileNameMmproj)
+        val mmprojOk = mmproj == null || (mmproj.exists() && mmproj.length() >= minimumUsableBytesFor(model.sizeMmprojBytes))
+        val installed = primaryOk && mmprojOk
+        val done = file.length() + (mmproj?.length() ?: 0L)
         model.copy(
             installed = installed,
             path = file.takeIf { it.exists() }?.absolutePath.orEmpty(),
-            downloadProgress = progressOf(file.length(), model.sizeBytes),
+            downloadProgress = progressOf(done, model.totalSizeBytes),
             downloading = false,
-            error = if (file.exists() && !installed) "Downloaded file is incomplete or invalid (${file.length()} bytes)." else "",
+            error = if (!installed && (file.exists() || (mmproj?.exists() == true))) "Downloaded files are incomplete or invalid." else "",
         )
     }
+
+    private fun minimumUsableBytesFor(expectedBytes: Long): Long =
+        maxOf(1_000_000L, (expectedBytes * 0.75).toLong())
 
     private fun minimumUsableBytes(model: LocalModelInfo): Long =
         maxOf(10_000_000L, (model.sizeBytes * 0.75).toLong())
