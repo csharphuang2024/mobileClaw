@@ -136,7 +136,7 @@ class LocalGemmaGateway(
 
         // 真正的工具结果只认 role=tool 且足够长的观察；绝不用系统提示词兜底
         val toolObservation = request.messages.lastOrNull { message ->
-            message.role == "tool" && (message.content?.length ?: 0) > 120 &&
+            message.role == "tool" && (message.content?.length ?: 0) > 40 &&
                 (message.content!!.contains("http", true) || message.content.contains("搜索结果") || message.content.contains("腾讯"))
         }?.content
 
