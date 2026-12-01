@@ -125,24 +125,34 @@ class LocalGemmaGateway(
         val wantsNotify = goal.contains("通知") || goal.contains("提醒")
         if (!wantsNews || !wantsNotify) return null
 
-        val historyText = request.messages.dropLast(1).joinToString("\n") { it.content.orEmpty() }
-        if (historyText.contains("已发送到通知栏") || historyText.contains("通知已发送")) {
-            return ChatResponse(content = "已完成：新闻汇总已发送到通知栏。")
+        // 工具选择阶段（只决定用哪些工具）不执行新闻流程，也不发通知
+        val looksLikeToolSelector = request.messages.any { message ->
+            message.role == "system" && (
+                message.content?.contains("Select the smallest useful MobileClaw tool set", ignoreCase = true) == true ||
+                    message.content?.contains("tool set for the current execution goal", ignoreCase = true) == true
+                )
         }
-        val resultMessage = request.messages.lastOrNull { it.role == "tool" }?.content
-            ?: request.messages.asReversed().mapNotNull { it.content }
-                .firstOrNull { it.contains("http", true) || it.contains("搜索结果") }
-        if (!resultMessage.isNullOrBlank() && resultMessage.length > 40) {
-            val body = resultMessage.replace(Regex("\\s+"), " ").trim().take(600)
-            val notified = postSystemNotification("腾讯科技新闻汇总", body)
-            return ChatResponse(
-                content = if (notified) {
-                    "已完成：今日腾讯科技新闻汇总已发送到通知栏。"
-                } else {
-                    "新闻汇总：$body"
-                },
-            )
+        if (looksLikeToolSelector) return null
+
+        // 真正的工具结果只认 role=tool 且足够长的观察；绝不用系统提示词兜底
+        val toolObservation = request.messages.lastOrNull { message ->
+            message.role == "tool" && (message.content?.length ?: 0) > 120 &&
+                (message.content!!.contains("http", true) || message.content.contains("搜索结果") || message.content.contains("腾讯"))
+        }?.content
+
+        if (toolObservation != null) {
+            val body = cleanNewsBody(toolObservation)
+            if (body.length < 30) return null
+            val posted = NewsNotificationDedup.shouldPost(goal)
+            if (posted) postSystemNotification("腾讯科技新闻汇总", body)
+            // 第一次给出摘要作为最终回答；后续阶段不再重复显示"已完成"
+            return if (posted) {
+                ChatResponse(content = "今日腾讯科技新闻汇总：\n$body")
+            } else {
+                ChatResponse(content = null)
+            }
         }
+
         val search = request.tools.firstOrNull { it.name == "web_search" } ?: return null
         val query = newsQuery(goal)
         return ChatResponse(
@@ -155,27 +165,54 @@ class LocalGemmaGateway(
         )
     }
 
+    private fun cleanNewsBody(raw: String): String {
+        var text = raw
+            .replace(Regex("(?i)skillresult\\([^)]*\\)"), " ")
+            .replace(Regex("(?s)<[^>]+>"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (text.length > 900) text = text.take(900) + "…"
+        return text
+    }
+
     private fun postSystemNotification(title: String, body: String): Boolean = runCatching {
         val nm = context.getSystemService(android.app.NotificationManager::class.java)
         if (!nm.areNotificationsEnabled()) return false
-        val channelId = "mobileclaw_agent"
-        nm.createNotificationChannel(
-            android.app.NotificationChannel(channelId, "MobileClaw 任务通知", android.app.NotificationManager.IMPORTANCE_DEFAULT)
-        )
-        val launch = context.packageManager.getLaunchIntentForPackage(context.packageName)
+        val channelId = "mobileclaw_news_v2"
+        val sound = android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION)
+        val attrs = android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        val channel = android.app.NotificationChannel(channelId, "MobileClaw 新闻通知", android.app.NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "新闻汇总与任务完成通知"
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0, 300, 150, 300)
+            setSound(sound, attrs)
+            enableLights(true)
+        }
+        nm.createNotificationChannel(channel)
+        val intent = android.content.Intent(context, com.mobileclaw.ui.MainActivity::class.java).apply {
+            action = android.content.Intent.ACTION_MAIN
+            addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+            flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
         val pi = android.app.PendingIntent.getActivity(
-            context, 0, launch ?: android.content.Intent(),
+            context, 10086, intent,
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
         )
         val n = androidx.core.app.NotificationCompat.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(title.take(60))
             .setContentText(body.take(200))
-            .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(body.take(1000)))
+            .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(body.take(1200)))
+            .setDefaults(androidx.core.app.NotificationCompat.DEFAULT_ALL)
+            .setVibrate(longArrayOf(0, 300, 150, 300))
             .setAutoCancel(true)
+            .setOnlyAlertOnce(false)
             .setContentIntent(pi)
             .build()
-        nm.notify(("news-" + System.currentTimeMillis()).hashCode(), n)
+        nm.notify(NEWS_NOTIFICATION_ID, n)
         true
     }.getOrDefault(false)
 
@@ -918,4 +955,21 @@ private fun ChatResponse.withValidToolCall(tools: List<ToolDefinition>): ChatRes
         value == null || (value is String && value.isBlank())
     }
     return if (missing.isEmpty()) this else null
+}
+
+private const val NEWS_NOTIFICATION_ID = 10086
+
+private object NewsNotificationDedup {
+    @Volatile private var lastHash = 0
+    @Volatile private var lastAt = 0L
+
+    /** 同一份搜索结果只发一次通知；后续阶段不再重复提醒。 */
+    fun shouldPost(goal: String): Boolean {
+        val hash = goal.hashCode()
+        val now = System.currentTimeMillis()
+        if (hash == lastHash && now - lastAt < 3 * 60_000L) return false
+        lastHash = hash
+        lastAt = now
+        return true
+    }
 }

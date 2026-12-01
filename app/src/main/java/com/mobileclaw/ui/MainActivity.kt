@@ -115,14 +115,27 @@ class MainActivity : ComponentActivity() {
                             com.mobileclaw.llm.ChatRequest(
                                 messages = listOf(
                                     com.mobileclaw.llm.Message(role = "user", content = "帮我获取汇总下今日腾讯科技新闻，然后发送手机通知给我"),
-                                    com.mobileclaw.llm.Message(role = "tool", content = "搜索结果：腾讯科技今日新闻 https://news.qq.com/ 1. 腾讯发布新模型 2. 腾讯云发布新品"),
+                                    com.mobileclaw.llm.Message(role = "tool", content = "搜索结果：腾讯科技今日新闻 https://news.qq.com/ 1. 腾讯混元发布新一代多模态模型，支持更长上下文。 2. 腾讯云发布新一代云原生数据库，性能提升明显。 3. 腾讯游戏公布新赛季计划。 4. 腾讯视频上线多部新剧。"),
                                 ),
                                 tools = listOf(tool, searchTool, notifyTool),
                                 stream = false,
                             )
                         )
                     }
-                    out.appendText("NOTIFY tool=" + (notify.toolCall?.skillId ?: "none") + " params=" + notify.toolCall?.params + "\n")
+                    out.appendText("NOTIFY tool=" + (notify.toolCall?.skillId ?: "none") + " params=" + notify.toolCall?.params + " content=" + (notify.content ?: "").take(200).replace("\n", " ") + "\n")
+                    val dup = kotlinx.coroutines.runBlocking {
+                        gateway.chat(
+                            com.mobileclaw.llm.ChatRequest(
+                                messages = listOf(
+                                    com.mobileclaw.llm.Message(role = "user", content = "帮我获取汇总下今日腾讯科技新闻，然后发送手机通知给我"),
+                                    com.mobileclaw.llm.Message(role = "tool", content = "搜索结果：腾讯科技今日新闻 https://news.qq.com/ 1. 腾讯混元发布新一代多模态模型。 2. 腾讯云发布数据库新品。"),
+                                ),
+                                tools = listOf(tool, searchTool, notifyTool),
+                                stream = false,
+                            )
+                        )
+                    }
+                    out.appendText("DUP tool=" + (dup.toolCall?.skillId ?: "none") + " content=" + (dup.content ?: "null") + "\n")
                     val story = kotlinx.coroutines.runBlocking {
                         gateway.chat(
                             com.mobileclaw.llm.ChatRequest(
