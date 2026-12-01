@@ -399,14 +399,15 @@ class LocalGemmaGateway(
         )
         var finalRaw = rawContent
         if (creative && finalRaw.isNotBlank() && !finalRaw.endsComplete()) {
-            repeat(2) {
+            var guard = 0
+            while (guard < 2 && !finalRaw.endsComplete()) {
+                guard++
                 val tail = finalRaw.takeLast(700)
                 val cont = continueCreative(tail, modelPath, mmprojPath)
-                if (cont.isBlank()) return@repeat
+                if (cont.isBlank()) break
                 val cleaned = stripOverlap(finalRaw, cont)
-                if (cleaned.isBlank()) return@repeat
+                if (cleaned.isBlank()) break
                 finalRaw = finalRaw.trimEnd() + cleaned
-                if (finalRaw.endsComplete()) return@repeat
             }
         }
         if (creative && finalRaw.isNotBlank()) CreativeDedup.mark(currentGoal)
@@ -1103,7 +1104,7 @@ private fun String.endsComplete(): Boolean {
 private fun stripOverlap(existing: String, next: String): String {
     val tail = existing.takeLast(80)
     for (n in minOf(80, tail.length) downTo 8) {
-        if (next.startswith(tail.takeLast(n))) return next.drop(n)
+        if (next.startsWith(tail.takeLast(n))) return next.drop(n)
     }
     return next
 }
