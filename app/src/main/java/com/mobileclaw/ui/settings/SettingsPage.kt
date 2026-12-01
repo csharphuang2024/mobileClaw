@@ -2613,7 +2613,7 @@ private fun LocalModelItem(
                 Text(
                     str(
                         R.string.local_model_requirements,
-                        formatCacheSize(model.sizeBytes),
+                        formatCacheSize(model.totalSizeBytes),
                         model.minRamGb,
                         model.recommendedRamGb,
                     ),
@@ -2621,9 +2621,14 @@ private fun LocalModelItem(
                     fontSize = 11.sp,
                 )
                 if (model.supportsChatRuntime && model.supportsVision) {
+                    val bundledProjector = model.runtimeNote == "llama_vl"
                     Text(
-                        if (pairedVisionInstalled) str(R.string.local_model_vision_ready) else str(R.string.local_model_vision_missing),
-                        color = if (pairedVisionInstalled) c.green else c.subtext,
+                        when {
+                            bundledProjector -> str(R.string.local_model_vision_bundled)
+                            pairedVisionInstalled -> str(R.string.local_model_vision_ready)
+                            else -> str(R.string.local_model_vision_missing)
+                        },
+                        color = if (bundledProjector || pairedVisionInstalled) c.green else c.subtext,
                         fontSize = 11.sp,
                     )
                 }
@@ -2702,12 +2707,14 @@ private fun LocalModelItem(
                 shape = RoundedCornerShape(18.dp),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
             ) { Text(if (model.installed) str(R.string.local_model_redownload) else str(R.string.local_model_download), fontSize = 12.sp, maxLines = 1) }
-            OutlinedButton(
-                onClick = onImport,
-                enabled = !model.downloading,
-                shape = RoundedCornerShape(18.dp),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-            ) { Text(str(R.string.local_model_import), fontSize = 12.sp, maxLines = 1, color = c.text) }
+            if (model.fileNameMmproj.isBlank()) {
+                OutlinedButton(
+                    onClick = onImport,
+                    enabled = !model.downloading,
+                    shape = RoundedCornerShape(18.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                ) { Text(str(R.string.local_model_import), fontSize = 12.sp, maxLines = 1, color = c.text) }
+            }
             if (model.installed) {
                 TextButton(onClick = onDelete, enabled = !model.downloading) {
                     Text(str(R.string.local_model_delete), color = c.red, fontSize = 12.sp)
