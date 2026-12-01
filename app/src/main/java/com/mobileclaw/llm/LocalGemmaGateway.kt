@@ -9,6 +9,11 @@ import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.mobileclaw.vpn.AppHttpProxy
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
@@ -117,7 +122,7 @@ class LocalGemmaGateway(
      * “搜新闻 + 发通知”改成确定性流程：先 web_search，拿到结果后直接 send_notification，
      * 不再让小模型反复选择工具。只对同时包含新闻/资讯和通知的目标生效。
      */
-    private fun deterministicNewsNotification(request: ChatRequest): ChatResponse? {
+    private suspend fun deterministicNewsNotification(request: ChatRequest): ChatResponse? {
         val userMessages = request.messages.filter { it.role == "user" }.mapNotNull { it.content }
         val goal = userMessages.firstOrNull { it.contains("新闻") || it.contains("资讯") || it.contains("腾讯") }
             ?: userMessages.lastOrNull() ?: return null
@@ -133,6 +138,19 @@ class LocalGemmaGateway(
                 )
         }
         if (looksLikeToolSelector) return null
+
+        // 直接用科技媒体 RSS 拿真实标题，质量比匿名搜索的站点简介好得多。
+        val headlines = fetchTechHeadlines()
+        if (headlines.isNotEmpty()) {
+            val tencentOnly = headlines.filter { it.first.contains("腾讯") }
+            val picked = (if (tencentOnly.isNotEmpty()) tencentOnly else headlines).take(6)
+            val title = if (tencentOnly.isNotEmpty()) "腾讯科技新闻汇总" else "今日科技新闻汇总"
+            val body = picked.joinToString("\n") { "• " + it.first }
+            val posted = NewsNotificationDedup.shouldPost(goal)
+            if (posted) postSystemNotification(title, body)
+            return if (posted) ChatResponse(content = title + "：\n" + body) else ChatResponse(content = null)
+        }
+
 
         // 真正的工具结果只认 role=tool 且足够长的观察；绝不用系统提示词兜底
         val toolObservation = request.messages.lastOrNull { message ->
@@ -163,6 +181,38 @@ class LocalGemmaGateway(
                 params = mapOf("query" to query, "max_results" to 8, "engine" to "bing"),
             ),
         )
+    }
+
+    private val newsHttp by lazy {
+        OkHttpClient.Builder()
+            .proxySelector(AppHttpProxy.proxySelector())
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private suspend fun fetchTechHeadlines(): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val feeds = listOf(
+            "https://www.ithome.com/rss/",
+            "https://rss.sina.com.cn/tech/rollnews.xml",
+        )
+        for (url in feeds) {
+            val items = runCatching {
+                val request = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0").build()
+                newsHttp.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use emptyList<Pair<String, String>>()
+                    val xml = response.body?.string().orEmpty()
+                    Regex("<item>([\s\S]*?)</item>").findAll(xml).map { match ->
+                        val item = match.groupValues[1]
+                        val title = Regex("<title>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</title>").find(item)
+                            ?.groupValues?.get(1)?.trim().orEmpty()
+                        title to ""
+                    }.filter { it.first.length in 6..80 }.take(20).toList()
+                }
+            }.getOrDefault(emptyList())
+            if (items.isNotEmpty()) return@withContext items
+        }
+        emptyList()
     }
 
     private fun cleanNewsBody(raw: String): String {
