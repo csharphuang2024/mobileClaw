@@ -99,6 +99,30 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     out.appendText("SEARCH tool=" + (search.toolCall?.skillId ?: "none") + " params=" + search.toolCall?.params + " content=" + (search.content ?: "").take(160).replace("\n", " ") + "\n")
+                    val notifyTool = com.mobileclaw.llm.ToolDefinition(
+                        name = "send_notification",
+                        description = "send a notification",
+                        parameters = com.mobileclaw.llm.ToolParameters(
+                            properties = mapOf(
+                                "title" to com.mobileclaw.llm.ToolProperty("string", ""),
+                                "body" to com.mobileclaw.llm.ToolProperty("string", ""),
+                            ),
+                            required = listOf("body"),
+                        ),
+                    )
+                    val notify = kotlinx.coroutines.runBlocking {
+                        gateway.chat(
+                            com.mobileclaw.llm.ChatRequest(
+                                messages = listOf(
+                                    com.mobileclaw.llm.Message(role = "user", content = "帮我获取汇总下今日腾讯科技新闻，然后发送手机通知给我"),
+                                    com.mobileclaw.llm.Message(role = "tool", content = "搜索结果：腾讯科技今日新闻 https://news.qq.com/ 1. 腾讯发布新模型 2. 腾讯云发布新品"),
+                                ),
+                                tools = listOf(tool, searchTool, notifyTool),
+                                stream = false,
+                            )
+                        )
+                    }
+                    out.appendText("NOTIFY tool=" + (notify.toolCall?.skillId ?: "none") + " params=" + notify.toolCall?.params + "\n")
                     val story = kotlinx.coroutines.runBlocking {
                         gateway.chat(
                             com.mobileclaw.llm.ChatRequest(

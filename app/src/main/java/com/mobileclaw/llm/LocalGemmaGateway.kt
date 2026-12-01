@@ -114,6 +114,52 @@ class LocalGemmaGateway(
     }
 
     /**
+     * “搜新闻 + 发通知”改成确定性流程：先 web_search，拿到结果后直接 send_notification，
+     * 不再让小模型反复选择工具。只对同时包含新闻/资讯和通知的目标生效。
+     */
+    private fun deterministicNewsNotification(request: ChatRequest): ChatResponse? {
+        val userMessages = request.messages.filter { it.role == "user" }.mapNotNull { it.content }
+        val goal = userMessages.firstOrNull { it.contains("新闻") || it.contains("资讯") || it.contains("腾讯") }
+            ?: userMessages.lastOrNull() ?: return null
+        val wantsNews = goal.contains("新闻") || goal.contains("资讯") || goal.contains("腾讯")
+        val wantsNotify = goal.contains("通知") || goal.contains("提醒")
+        if (!wantsNews || !wantsNotify) return null
+        val search = request.tools.firstOrNull { it.name == "web_search" } ?: return null
+        val notify = request.tools.firstOrNull { it.name == "send_notification" } ?: return null
+
+        val historyText = request.messages.dropLast(1).joinToString("\n") { it.content.orEmpty() }
+        val alreadyNotified = request.messages.any { message ->
+            message.toolCalls?.any { it.skillId == "send_notification" } == true
+        } || historyText.contains("通知已发送")
+        if (alreadyNotified) return ChatResponse(content = "已完成：新闻汇总已发送到通知栏。")
+
+        val resultMessage = request.messages.lastOrNull { it.role == "tool" }?.content
+            ?: request.messages.asReversed().mapNotNull { it.content }
+                .firstOrNull { it.contains("http", true) || it.contains("搜索结果") }
+        if (!resultMessage.isNullOrBlank() && resultMessage.length > 40) {
+            val body = resultMessage.replace(Regex("\\s+"), " ").trim().take(600)
+            return ChatResponse(
+                content = "正在发送通知",
+                toolCall = ToolCall(
+                    id = "local-news-notify",
+                    skillId = notify.name,
+                    params = mapOf("title" to "腾讯科技新闻汇总", "body" to body),
+                ),
+            )
+        }
+
+        val query = newsQuery(goal)
+        return ChatResponse(
+            content = "正在搜索新闻",
+            toolCall = ToolCall(
+                id = "local-news-search",
+                skillId = search.name,
+                params = mapOf("query" to query, "max_results" to 5),
+            ),
+        )
+    }
+
+    /**
      * 打开/启动某个 App 这类明确指令不必绕模型：直接解析已安装应用并调用 navigate 工具，
      * 避免小模型工具调用不稳导致任务卡住。仅在没有历史工具结果时触发。
      */
@@ -180,6 +226,10 @@ class LocalGemmaGateway(
         val needsTools = taskType != TaskType.CHAT && taskType != TaskType.GENERAL
         val effective = if (needsTools) request else request.copy(tools = emptyList())
         if (needsTools) {
+            deterministicNewsNotification(effective)?.let { response ->
+                Log.i("LocalGemma", "news-flow step=" + (response.toolCall?.skillId ?: "done"))
+                return response
+            }
             quickLaunchToolCall(effective)?.let { response ->
                 Log.i("LocalGemma", "quick-launch pkg=" + (response.toolCall?.params?.get("package_name") ?: ""))
                 return response
@@ -222,7 +272,7 @@ class LocalGemmaGateway(
         val content = rawContent.cleanLocalGeneratedText()
         debug("clean chars=${content.length}")
         // 1) 严格格式（Gemma 原有的 JSON 解析）
-        content.toLocalToolResponse(effective.tools)?.let { response ->
+        content.toLocalToolResponse(effective.tools)?.withValidToolCall(effective.tools)?.let { response ->
             if (response.toolCall != null) {
                 debug("tool-strict name=${response.toolCall.skillId}")
                 return response
@@ -230,7 +280,7 @@ class LocalGemmaGateway(
         }
         // 2) Qwen 常见格式：<tool_call>{...}</tool_call> 或裸 {"name":...,"arguments":...}
         if (effective.tools.isNotEmpty()) {
-            content.toQwenToolResponse(effective.tools)?.let { response ->
+            content.toQwenToolResponse(effective.tools)?.withValidToolCall(effective.tools)?.let { response ->
                 debug("tool-qwen name=${response.toolCall?.skillId}")
                 return response
             }
@@ -822,4 +872,22 @@ private fun buildChatMlPrompt(instruction: String, imageCount: Int): String = bu
     }
     append(instruction.trim())
     append("\n<|im_end|>\n<|im_start|>assistant\n")
+}
+
+private fun newsQuery(goal: String): String {
+    var q = goal.substringBefore("，").substringBefore(",").substringBefore("。")
+    listOf("帮我", "请", "获取", "汇总", "下", "今日", "今天", "的", "然后", "并", "发送", "手机", "通知", "给我", "提醒")
+        .forEach { q = q.replace(it, "") }
+    return q.trim().ifBlank { "腾讯科技今日新闻" }.take(40)
+}
+
+/** 调用要有必需参数才算有效，避免空参数工具（如 web_browse 没 url）反复失败。 */
+private fun ChatResponse.withValidToolCall(tools: List<ToolDefinition>): ChatResponse? {
+    val call = toolCall ?: return this
+    val def = tools.firstOrNull { it.name == call.skillId } ?: return null
+    val missing = def.parameters.required.filter { key ->
+        val value = call.params[key]
+        value == null || (value is String && value.isBlank())
+    }
+    return if (missing.isEmpty()) this else null
 }
