@@ -123,9 +123,8 @@ class LocalGemmaGateway(
         modelPath: String,
         mmprojPath: String,
     ): ChatResponse? {
-        val userMessages = request.messages.filter { it.role == "user" }.mapNotNull { it.content }
-        val goal = userMessages.firstOrNull { it.contains("新闻") || it.contains("资讯") || it.contains("热点") }
-            ?: userMessages.lastOrNull() ?: return null
+        val goal = request.messages.firstOrNull { it.role == "user" && !it.content.isNullOrBlank() }
+            ?.content ?: return null
         val wantsNews = listOf("新闻", "资讯", "热点", "报道").any { goal.contains(it) }
         val wantsNotify = goal.contains("通知") || goal.contains("提醒")
         if (!wantsNews || !wantsNotify) return null
@@ -325,7 +324,14 @@ class LocalGemmaGateway(
             TaskClassifier.classify(userText, request.imageBase64Present(), hasFile = false)
         }.getOrDefault(TaskType.GENERAL)
         val needsTools = taskType != TaskType.CHAT && taskType != TaskType.GENERAL
-        val effective = if (needsTools) request else request.copy(tools = emptyList())
+        // 只按“本轮用户目标”判断，不扫描历史会话；没明确要通知就不把通知工具给模型。
+        val currentGoal = request.messages.firstOrNull { it.role == "user" && !it.content.isNullOrBlank() }
+            ?.content.orEmpty()
+        val notifyAsked = currentGoal.contains("通知") || currentGoal.contains("提醒")
+        val modelTools = request.tools.filterNot { tool ->
+            tool.name == "send_notification" && !notifyAsked
+        }
+        val effective = if (needsTools) request.copy(tools = modelTools) else request.copy(tools = emptyList())
         if (needsTools) {
             deterministicNewsNotification(effective, modelPath, mmprojPath)?.let { response ->
                 Log.i("LocalGemma", "news-flow step=" + (response.toolCall?.skillId ?: "done"))
