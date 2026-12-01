@@ -237,7 +237,7 @@ class LocalGemmaGateway(
         }
         Log.i("LocalGemma", "llama vl done model=${model.id} rawChars=${rawContent.length} cleanChars=${content.length} cost=${System.currentTimeMillis() - startedAt}ms")
         // 3) 解析失败也不要再报"没能匹配到工具"：当作正常回答返回，避免把创作类任务卡死。
-        ChatResponse(content = content.ifBlank { null })
+        return ChatResponse(content = content.ifBlank { null })
     }
 
     override suspend fun embed(text: String): FloatArray {
